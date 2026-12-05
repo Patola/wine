@@ -3796,8 +3796,9 @@ static VkResult win32u_vkQueueSubmit( VkQueue client_queue, uint32_t count, cons
         {
             if (!(wait_semaphores = mem_alloc( &pool, (submit->waitSemaphoreCount + wait_count) * sizeof(*wait_semaphores) ))) goto failed;
             memcpy( wait_semaphores, submit->pWaitSemaphores, submit->waitSemaphoreCount * sizeof(*wait_semaphores) );
-            if (!(values = mem_alloc( &pool, (timeline->waitSemaphoreValueCount + wait_count) * sizeof(*values) ))) goto failed;
-            memcpy( values, timeline->pWaitSemaphoreValues, timeline->waitSemaphoreValueCount * sizeof(*values) );
+            if (!(values = mem_alloc( &pool, (submit->waitSemaphoreCount + wait_count) * sizeof(*values) ))) goto failed;
+            memset( values, 0, (submit->waitSemaphoreCount + wait_count) * sizeof(*values) );
+            memcpy( values, timeline->pWaitSemaphoreValues, min( timeline->waitSemaphoreValueCount, submit->waitSemaphoreCount ) * sizeof(*values) );
             if (convert_waits)
             {
                 for (uint32_t j = 0; j < submit->waitSemaphoreCount; j++)
@@ -3818,10 +3819,9 @@ static VkResult win32u_vkQueueSubmit( VkQueue client_queue, uint32_t count, cons
             {
                 wait_semaphores[submit->waitSemaphoreCount + j] = wait_infos[j].semaphore;
                 wait_stages[submit->waitSemaphoreCount + j] = wait_infos[j].stageMask;
+                values[submit->waitSemaphoreCount + j] = wait_infos[j].value;
             }
             submit->waitSemaphoreCount += wait_count;
-
-            for (uint32_t j = 0; j < wait_count; j++) values[submit->waitSemaphoreCount + j] = wait_infos[j].value;
             timeline->waitSemaphoreValueCount = submit->waitSemaphoreCount;
             timeline->pWaitSemaphoreValues = values;
 
@@ -3839,8 +3839,9 @@ static VkResult win32u_vkQueueSubmit( VkQueue client_queue, uint32_t count, cons
         {
             if (!(signal_semaphores = mem_alloc( &pool, (submit->signalSemaphoreCount + signal_count) * sizeof(*signal_semaphores) ))) goto failed;
             memcpy( signal_semaphores, submit->pSignalSemaphores, submit->signalSemaphoreCount * sizeof(*signal_semaphores) );
-            if (!(values = mem_alloc( &pool, submit->signalSemaphoreCount * sizeof(*values) ))) goto failed;
-            memcpy( values, timeline->pSignalSemaphoreValues, timeline->signalSemaphoreValueCount * sizeof(*values) );
+            if (!(values = mem_alloc( &pool, (submit->signalSemaphoreCount + signal_count) * sizeof(*values) ))) goto failed;
+            memset( values, 0, (submit->signalSemaphoreCount + signal_count) * sizeof(*values) );
+            memcpy( values, timeline->pSignalSemaphoreValues, min( timeline->signalSemaphoreValueCount, submit->signalSemaphoreCount ) * sizeof(*values) );
             if (convert_signals)
             {
                 for (uint32_t j = 0; j < submit->signalSemaphoreCount; j++)
@@ -3851,11 +3852,13 @@ static VkResult win32u_vkQueueSubmit( VkQueue client_queue, uint32_t count, cons
                     add_sem_signal_op( device, semaphore, values[j], &signal_semaphores[j], &values[j], FALSE );
                 }
             }
-            for (uint32_t j = 0; j < signal_count; j++) signal_semaphores[submit->signalSemaphoreCount + j] = signal_infos[j].semaphore;
+            for (uint32_t j = 0; j < signal_count; j++)
+            {
+                signal_semaphores[submit->signalSemaphoreCount + j] = signal_infos[j].semaphore;
+                values[submit->signalSemaphoreCount + j] = signal_infos[j].value;
+            }
             submit->signalSemaphoreCount += signal_count;
             submit->pSignalSemaphores = signal_semaphores;
-
-            for (uint32_t j = 0; j < signal_count; j++) values[submit->signalSemaphoreCount + j] = signal_infos[j].value;
             timeline->signalSemaphoreValueCount = submit->signalSemaphoreCount;
             timeline->pSignalSemaphoreValues = values;
 
