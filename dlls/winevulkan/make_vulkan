@@ -2279,7 +2279,10 @@ class StructConversionFunction(object):
                     if m.is_generic_handle():
                         body += f"            out_ext->{m.name} = in_ext->{m.name};\n"
                         continue
-                    body += ident + m.copy("in_ext->", "out_ext->", self.direction, self.conv, Unwrap.HOST, self.const, conversions, ext)
+                    # win32u implements VK_KHR_win32_keyed_mutex itself and needs the wrapped
+                    # (client) VkDeviceMemory handles to find the D3DKMT keyed mutex objects.
+                    ext_unwrap = self.unwrap if ext.name == "VkWin32KeyedMutexAcquireReleaseInfoKHR" else Unwrap.HOST
+                    body += ident + m.copy("in_ext->", "out_ext->", self.direction, self.conv, ext_unwrap, self.const, conversions, ext)
 
                 if self.direction == Direction.INPUT:
                     body += ident + "out_header->pNext = (void *)out_ext;\n"
