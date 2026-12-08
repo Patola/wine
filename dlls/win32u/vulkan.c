@@ -189,6 +189,8 @@ struct swapchain
     struct vulkan_swapchain obj;
     struct surface *surface;
     VkExtent2D extents;
+    BOOL created_mismatched; /* created with a size that doesn't match created_rect */
+    RECT created_rect;       /* window client rect when the swapchain was created */
 
     /* fs hack data below */
     UINT fshack_dpi;
@@ -3141,6 +3143,13 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
     vulkan_object_init( &swapchain->obj.obj, host_swapchain );
     swapchain->surface = surface;
     swapchain->extents = create_info->imageExtent;
+    if (get_surface_rect( surface->hwnd, &swapchain->created_rect, NtUserGetDpiForWindow( surface->hwnd ) ) &&
+        !extents_equals( &swapchain->extents, &swapchain->created_rect ))
+    {
+        TRACE( "Swapchain %p size %ux%u doesn't match client rect %s at creation\n", swapchain,
+               swapchain->extents.width, swapchain->extents.height, wine_dbgstr_rect( &swapchain->created_rect ) );
+        swapchain->created_mismatched = TRUE;
+    }
     instance->p_insert_object( instance, &swapchain->obj.obj );
 
     if (swapchain->fshack_dpi)
@@ -3207,22 +3216,33 @@ void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR client
     free( swapchain );
 }
 
-static VkResult win32u_vkAcquireNextImage2KHR( VkDevice client_device, const VkAcquireNextImageInfoKHR *acquire_info,
-                                               uint32_t *image_index )
+/* Windows presents a swapchain that doesn't match its window scaled, and doesn't report
+ * VK_SUBOPTIMAL_KHR for a mismatch the application created the swapchain with; some applications
+ * treat it as fatal there (DOOM VFR). Only report it once the window changed since creation. */
+static BOOL swapchain_mismatch_unchanged( struct swapchain *swapchain, const RECT *client_rect )
 {
-    struct vulkan_semaphore *semaphore = acquire_info->semaphore ? vulkan_semaphore_from_handle( acquire_info->semaphore ) : NULL;
-    struct vulkan_fence *fence = acquire_info->fence ? vulkan_fence_from_handle( acquire_info->fence ) : NULL;
-    struct swapchain *swapchain = swapchain_from_handle( acquire_info->swapchain );
-    struct vulkan_device *device = vulkan_device_from_handle( client_device );
-    VkAcquireNextImageInfoKHR acquire_info_host = *acquire_info;
+    const RECT *created = &swapchain->created_rect;
+
+    return swapchain->created_mismatched &&
+           client_rect->right - client_rect->left == created->right - created->left &&
+           client_rect->bottom - client_rect->top == created->bottom - created->top;
+}
+
+static VkResult swapchain_acquire_result( struct swapchain *swapchain, VkResult res )
+{
     struct surface *surface = swapchain->surface;
     RECT client_rect;
-    VkResult res;
+    BOOL have_rect;
 
-    acquire_info_host.swapchain = swapchain->obj.host.swapchain;
-    acquire_info_host.semaphore = semaphore ? semaphore->host.semaphore : 0;
-    acquire_info_host.fence = fence ? fence->host.fence : 0;
-    res = device->p_vkAcquireNextImage2KHR( device->host.device, &acquire_info_host, image_index );
+    if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR) return res;
+    have_rect = get_surface_rect( surface->hwnd, &client_rect, NtUserGetDpiForWindow( surface->hwnd ) );
+
+    if (res == VK_SUBOPTIMAL_KHR && have_rect && swapchain_mismatch_unchanged( swapchain, &client_rect ))
+    {
+        WARN( "Swapchain %p size %ux%u was created for client rect %s, ignoring VK_SUBOPTIMAL_KHR\n", swapchain,
+              swapchain->extents.width, swapchain->extents.height, wine_dbgstr_rect( &client_rect ) );
+        res = VK_SUCCESS;
+    }
 
     if (!res && swapchain->fshack_dpi != surface_get_fshack_dpi( surface ))
     {
@@ -3230,8 +3250,8 @@ static VkResult win32u_vkAcquireNextImage2KHR( VkDevice client_device, const VkA
         return VK_SUBOPTIMAL_KHR;
     }
 
-    if (!res && get_surface_rect( surface->hwnd, &client_rect, NtUserGetDpiForWindow( surface->hwnd ) ) &&
-        !extents_equals( &swapchain->extents, &client_rect ))
+    if (!res && have_rect && !extents_equals( &swapchain->extents, &client_rect ) &&
+        !swapchain_mismatch_unchanged( swapchain, &client_rect ))
     {
         WARN( "Swapchain size %dx%d does not match client rect %s, returning VK_SUBOPTIMAL_KHR\n",
               swapchain->extents.width, swapchain->extents.height, wine_dbgstr_rect( &client_rect ) );
@@ -3241,6 +3261,24 @@ static VkResult win32u_vkAcquireNextImage2KHR( VkDevice client_device, const VkA
     return res;
 }
 
+static VkResult win32u_vkAcquireNextImage2KHR( VkDevice client_device, const VkAcquireNextImageInfoKHR *acquire_info,
+                                               uint32_t *image_index )
+{
+    struct vulkan_semaphore *semaphore = acquire_info->semaphore ? vulkan_semaphore_from_handle( acquire_info->semaphore ) : NULL;
+    struct vulkan_fence *fence = acquire_info->fence ? vulkan_fence_from_handle( acquire_info->fence ) : NULL;
+    struct swapchain *swapchain = swapchain_from_handle( acquire_info->swapchain );
+    struct vulkan_device *device = vulkan_device_from_handle( client_device );
+    VkAcquireNextImageInfoKHR acquire_info_host = *acquire_info;
+    VkResult res;
+
+    acquire_info_host.swapchain = swapchain->obj.host.swapchain;
+    acquire_info_host.semaphore = semaphore ? semaphore->host.semaphore : 0;
+    acquire_info_host.fence = fence ? fence->host.fence : 0;
+    res = device->p_vkAcquireNextImage2KHR( device->host.device, &acquire_info_host, image_index );
+
+    return swapchain_acquire_result( swapchain, res );
+}
+
 static VkResult win32u_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchainKHR client_swapchain, uint64_t timeout,
                                               VkSemaphore client_semaphore, VkFence client_fence, uint32_t *image_index )
 {
@@ -3248,29 +3286,13 @@ static VkResult win32u_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchai
     struct vulkan_fence *fence = client_fence ? vulkan_fence_from_handle( client_fence ) : NULL;
     struct swapchain *swapchain = swapchain_from_handle( client_swapchain );
     struct vulkan_device *device = vulkan_device_from_handle( client_device );
-    struct surface *surface = swapchain->surface;
-    RECT client_rect;
     VkResult res;
 
     res = device->p_vkAcquireNextImageKHR( device->host.device, swapchain->obj.host.swapchain, timeout,
                                               semaphore ? semaphore->host.semaphore : 0, fence ? fence->host.fence : 0,
                                               image_index );
 
-    if (!res && swapchain->fshack_dpi != surface_get_fshack_dpi( surface ))
-    {
-        WARN( "window %p swapchain %p needs fullscreen hack VK_SUBOPTIMAL_KHR\n", surface->hwnd, swapchain );
-        return VK_SUBOPTIMAL_KHR;
-    }
-
-    if (!res && get_surface_rect( surface->hwnd, &client_rect, NtUserGetDpiForWindow( surface->hwnd ) ) &&
-        !extents_equals( &swapchain->extents, &client_rect ))
-    {
-        WARN( "Swapchain size %dx%d does not match client rect %s, returning VK_SUBOPTIMAL_KHR\n",
-              swapchain->extents.width, swapchain->extents.height, wine_dbgstr_rect( &client_rect ) );
-        return VK_SUBOPTIMAL_KHR;
-    }
-
-    return res;
+    return swapchain_acquire_result( swapchain, res );
 }
 
 static VkResult win32u_vkGetSwapchainImagesKHR( VkDevice client_device, VkSwapchainKHR client_swapchain,
@@ -3551,15 +3573,32 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
             if (present_info->pResults) present_info->pResults[i] = VK_ERROR_OUT_OF_DATE_KHR;
             if (res >= VK_SUCCESS) res = VK_ERROR_OUT_OF_DATE_KHR;
         }
+        else if (swapchain_res == VK_SUBOPTIMAL_KHR && swapchain_mismatch_unchanged( swapchain, &client_rect ) &&
+                 (present_info->pResults || present_info->swapchainCount == 1))
+        {
+            WARN( "Swapchain %p size %ux%u was created for client rect %s, ignoring VK_SUBOPTIMAL_KHR\n", swapchain,
+                  swapchain->extents.width, swapchain->extents.height, wine_dbgstr_rect( &client_rect ) );
+            if (present_info->pResults) present_info->pResults[i] = VK_SUCCESS;
+            else res = VK_SUCCESS;
+        }
         else if (swapchain_res)
             WARN( "Present returned status %d for swapchain %p\n", swapchain_res, swapchain );
-        else if (!extents_equals( &swapchain->extents, &client_rect ))
+        else if (!extents_equals( &swapchain->extents, &client_rect ) &&
+                 !swapchain_mismatch_unchanged( swapchain, &client_rect ))
         {
             WARN( "Swapchain size %dx%d does not match client rect %s, returning VK_SUBOPTIMAL_KHR\n",
                   swapchain->extents.width, swapchain->extents.height, wine_dbgstr_rect( &client_rect ) );
             if (present_info->pResults) present_info->pResults[i] = VK_SUBOPTIMAL_KHR;
             if (!res) res = VK_SUBOPTIMAL_KHR;
         }
+    }
+
+    /* the overall result is suboptimal only if a swapchain still is */
+    if (res == VK_SUBOPTIMAL_KHR && present_info->pResults)
+    {
+        res = VK_SUCCESS;
+        for (uint32_t i = 0; i < present_info->swapchainCount; i++)
+            if (present_info->pResults[i] == VK_SUBOPTIMAL_KHR) res = VK_SUBOPTIMAL_KHR;
     }
 
     if (TRACE_ON( fps ))
