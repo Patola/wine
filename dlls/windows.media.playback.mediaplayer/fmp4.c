@@ -163,9 +163,24 @@ static int parse_tenc( const unsigned char *data, const struct box *tenc, struct
 /* Undo the protection of one sample entry: give it its original format back, free its sinf. */
 static int clear_sample_entry( unsigned char *data, const struct box *entry, struct fmp4_track *track )
 {
+    const unsigned char *payload = data + box_payload( entry );
+    size_t payload_size = entry->size - entry->header;
     struct box sinf, frma, schm, schi, tenc;
     size_t children;
     int ret;
+
+    /* the basic format, protected or not */
+    if (track->handler == BOX('v','i','d','e') && payload_size >= 28)
+    {
+        track->width = rd16( payload + 24 );
+        track->height = rd16( payload + 26 );
+    }
+    else if (track->handler == BOX('s','o','u','n') && payload_size >= 28)
+    {
+        track->channels = rd16( payload + 16 );
+        track->sample_size = rd16( payload + 18 );
+        track->sample_rate = rd32( payload + 24 ) >> 16;
+    }
 
     switch (entry->type)
     {
@@ -275,10 +290,12 @@ int fmp4_clear_init( unsigned char *data, size_t size, struct fmp4_track *track 
         }
     }
 
-    TRACE( "track %u, handler %s, format %s, scheme %s, protected %d, pattern %u:%u, IV size %u, constant IV size %u.\n",
+    TRACE( "track %u, handler %s, format %s, scheme %s, protected %d, pattern %u:%u, IV size %u, constant IV size %u, "
+           "%ux%u, %u channels, %u bits, %u Hz.\n",
            track->track_id, debugstr_box( track->handler ), debugstr_box( track->format ),
            debugstr_box( track->scheme ), track->is_protected, track->crypt_byte_block, track->skip_byte_block,
-           track->iv_size, track->constant_iv_size );
+           track->iv_size, track->constant_iv_size, track->width, track->height, track->channels, track->sample_size,
+           track->sample_rate );
     return FMP4_OK;
 }
 

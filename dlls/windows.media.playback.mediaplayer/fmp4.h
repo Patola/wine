@@ -38,6 +38,10 @@ struct fmp4_track
     unsigned char constant_iv[16];
     unsigned char kid[16];
     unsigned int default_sample_size;   /* from trex */
+    unsigned int width, height;         /* video sample entry */
+    unsigned int channels;              /* audio sample entry */
+    unsigned int sample_size;
+    unsigned int sample_rate;
 };
 
 /* AES-ECB decryption of SIZE bytes (a multiple of 16) in place, with the track's key. */
