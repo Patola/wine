@@ -427,10 +427,13 @@ static HRESULT WINAPI data_writer_put_ByteOrder(IDataWriter *iface, ByteOrder va
     return E_NOTIMPL;
 }
 
+static HRESULT WINAPI data_writer_WriteBytes(IDataWriter *iface, UINT32 value_size, BYTE *value);
+
 static HRESULT WINAPI data_writer_WriteByte(IDataWriter *iface, BYTE value)
 {
-    FIXME("iface %p, value %u stub!\n", iface, value);
-    return E_NOTIMPL;
+    TRACE("iface %p, value %u.\n", iface, value);
+
+    return data_writer_WriteBytes(iface, 1, &value);
 }
 
 static HRESULT WINAPI data_writer_WriteBytes(IDataWriter *iface, UINT32 value_size, BYTE *value)
