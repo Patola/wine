@@ -19,6 +19,12 @@
 
 #include "private.h"
 #include "robuffer.h"
+#include "bcrypt.h"
+#include "mfapi.h"
+#include "mfidl.h"
+#include "mfreadwrite.h"
+#include "mferror.h"
+#include "fmp4.h"
 
 #include "wine/debug.h"
 
@@ -1819,28 +1825,653 @@ static HRESULT adaptive_media_source_download( struct adaptive_media_source *imp
     return hr;
 }
 
+/*
+ * The presentation as one fragmented MP4 byte stream: the initialization segments of the selected
+ * renditions merged into one, then every rendition's media segments in presentation order. Media
+ * segments are fetched (through DownloadRequested) when first read, decrypted in place, and cached.
+ */
+
+struct rendition
+{
+    const struct hls_playlist *playlist;
+    struct fmp4_track track;
+    BCRYPT_KEY_HANDLE key;
+};
+
+struct stream_part
+{
+    UINT64 offset;
+    UINT64 size;
+    int rendition;      /* -1 for the merged initialization segment */
+    UINT segment;
+};
+
+#define PRESENTATION_CACHE_SIZE 4
+
+struct presentation_stream
+{
+    IMFByteStream IMFByteStream_iface;
+    LONG ref;
+
+    struct adaptive_media_source *source;
+    CRITICAL_SECTION cs;
+    struct rendition renditions[2];
+    UINT rendition_count;
+    BYTE *init;
+    size_t init_size;
+    struct stream_part *parts;
+    UINT part_count;
+    UINT64 length;
+    UINT64 position;
+    struct
+    {
+        UINT part;
+        BYTE *data;
+    } cache[PRESENTATION_CACHE_SIZE];
+    UINT cache_next;
+};
+
+static int ecb_decrypt( void *context, unsigned char *blocks, size_t size )
+{
+    ULONG done;
+    return BCryptDecrypt( context, blocks, size, NULL, NULL, 0, blocks, size, &done, 0 ) ? -1 : 0;
+}
+
+static HRESULT hresult_from_fmp4( int ret )
+{
+    switch (ret)
+    {
+    case FMP4_OK: return S_OK;
+    case FMP4_E_NOTIMPL: return E_NOTIMPL;
+    case FMP4_E_MEMORY: return E_OUTOFMEMORY;
+    case FMP4_E_DECRYPT: return NTE_BAD_KEY;
+    default: return MF_E_INVALID_FILE_FORMAT;
+    }
+}
+
+static HRESULT uri_file_size( const WCHAR *uri, UINT64 *size )
+{
+    WIN32_FILE_ATTRIBUTE_DATA attributes;
+    WCHAR *path;
+    BOOL ret;
+
+    if (!(path = path_from_uri( uri )))
+    {
+        FIXME( "Only local files are supported, cannot size %s.\n", debugstr_w( uri ) );
+        return E_NOTIMPL;
+    }
+    ret = GetFileAttributesExW( path, GetFileExInfoStandard, &attributes );
+    free( path );
+    if (!ret) return HRESULT_FROM_WIN32( GetLastError() );
+    *size = ((UINT64)attributes.nFileSizeHigh << 32) | attributes.nFileSizeLow;
+    return S_OK;
+}
+
+static inline struct presentation_stream *impl_from_IMFByteStream( IMFByteStream *iface )
+{
+    return CONTAINING_RECORD( iface, struct presentation_stream, IMFByteStream_iface );
+}
+
+/* Get the clear data of a part, fetching, decrypting and caching a media segment. Called locked. */
+static HRESULT presentation_stream_get_part( struct presentation_stream *impl, UINT index, const BYTE **data )
+{
+    const struct stream_part *part = &impl->parts[index];
+    const struct rendition *rendition;
+    SIZE_T size;
+    BYTE *buffer;
+    HRESULT hr;
+    UINT i;
+    int ret;
+
+    if (part->rendition < 0)
+    {
+        *data = impl->init;
+        return S_OK;
+    }
+    for (i = 0; i < PRESENTATION_CACHE_SIZE; i++)
+    {
+        if (impl->cache[i].data && impl->cache[i].part == index)
+        {
+            *data = impl->cache[i].data;
+            return S_OK;
+        }
+    }
+
+    rendition = &impl->renditions[part->rendition];
+    if (FAILED(hr = adaptive_media_source_download( impl->source, AdaptiveMediaSourceResourceType_MediaSegment,
+                                                    rendition->playlist->segments[part->segment].uri, &buffer, &size )))
+        return hr;
+    if (size != part->size)
+    {
+        ERR( "Segment %s is %Iu bytes, expected %I64u.\n", debugstr_w( rendition->playlist->segments[part->segment].uri ),
+             size, part->size );
+        free( buffer );
+        return MF_E_INVALID_FILE_FORMAT;
+    }
+    if ((ret = fmp4_clear_segment( buffer, size, &rendition->track, ecb_decrypt, rendition->key )))
+    {
+        ERR( "Failed to clear segment %s, error %d.\n", debugstr_w( rendition->playlist->segments[part->segment].uri ), ret );
+        free( buffer );
+        return hresult_from_fmp4( ret );
+    }
+
+    i = impl->cache_next++ % PRESENTATION_CACHE_SIZE;
+    free( impl->cache[i].data );
+    impl->cache[i].data = buffer;
+    impl->cache[i].part = index;
+    *data = buffer;
+    return S_OK;
+}
+
+static HRESULT presentation_stream_read_at( struct presentation_stream *impl, BYTE *buffer, ULONG size, UINT64 offset, ULONG *read )
+{
+    HRESULT hr = S_OK;
+
+    *read = 0;
+    EnterCriticalSection( &impl->cs );
+    while (size && offset < impl->length)
+    {
+        UINT low = 0, high = impl->part_count, index;
+        const struct stream_part *part;
+        const BYTE *data = NULL;
+        ULONG count;
+
+        /* the last part that starts at or before offset */
+        while (high - low > 1)
+        {
+            UINT mid = (low + high) / 2;
+            if (impl->parts[mid].offset <= offset) low = mid;
+            else high = mid;
+        }
+        index = low;
+        part = &impl->parts[index];
+        if (FAILED(hr = presentation_stream_get_part( impl, index, &data ))) break;
+
+        count = min( size, part->offset + part->size - offset );
+        memcpy( buffer, data + (offset - part->offset), count );
+        buffer += count;
+        size -= count;
+        offset += count;
+        *read += count;
+    }
+    LeaveCriticalSection( &impl->cs );
+
+    /* a short read is still a read */
+    return *read ? S_OK : hr;
+}
+
+static HRESULT WINAPI presentation_stream_QueryInterface( IMFByteStream *iface, REFIID riid, void **out )
+{
+    TRACE( "iface %p, riid %s, out %p.\n", iface, debugstr_guid( riid ), out );
+
+    if (IsEqualIID( riid, &IID_IMFByteStream ) || IsEqualIID( riid, &IID_IUnknown ))
+    {
+        *out = iface;
+        IMFByteStream_AddRef( iface );
+        return S_OK;
+    }
+
+    TRACE( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( riid ) );
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI presentation_stream_AddRef( IMFByteStream *iface )
+{
+    struct presentation_stream *impl = impl_from_IMFByteStream( iface );
+    return InterlockedIncrement( &impl->ref );
+}
+
+static ULONG WINAPI presentation_stream_Release( IMFByteStream *iface )
+{
+    struct presentation_stream *impl = impl_from_IMFByteStream( iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+    UINT i;
+
+    if (!ref)
+    {
+        for (i = 0; i < PRESENTATION_CACHE_SIZE; i++) free( impl->cache[i].data );
+        for (i = 0; i < impl->rendition_count; i++) if (impl->renditions[i].key) BCryptDestroyKey( impl->renditions[i].key );
+        free( impl->parts );
+        free( impl->init );
+        IAdaptiveMediaSource_Release( &impl->source->IAdaptiveMediaSource_iface );
+        impl->cs.DebugInfo->Spare[0] = 0;
+        DeleteCriticalSection( &impl->cs );
+        free( impl );
+    }
+    return ref;
+}
+
+static HRESULT WINAPI presentation_stream_GetCapabilities( IMFByteStream *iface, DWORD *capabilities )
+{
+    TRACE( "iface %p, capabilities %p.\n", iface, capabilities );
+    *capabilities = MFBYTESTREAM_IS_READABLE | MFBYTESTREAM_IS_SEEKABLE;
+    return S_OK;
+}
+
+static HRESULT WINAPI presentation_stream_GetLength( IMFByteStream *iface, QWORD *length )
+{
+    struct presentation_stream *impl = impl_from_IMFByteStream( iface );
+    TRACE( "iface %p, length %p.\n", iface, length );
+    *length = impl->length;
+    return S_OK;
+}
+
+static HRESULT WINAPI presentation_stream_SetLength( IMFByteStream *iface, QWORD length )
+{
+    WARN( "iface %p, length %I64u: read-only stream.\n", iface, length );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI presentation_stream_GetCurrentPosition( IMFByteStream *iface, QWORD *position )
+{
+    struct presentation_stream *impl = impl_from_IMFByteStream( iface );
+    TRACE( "iface %p, position %p.\n", iface, position );
+    EnterCriticalSection( &impl->cs );
+    *position = impl->position;
+    LeaveCriticalSection( &impl->cs );
+    return S_OK;
+}
+
+static HRESULT WINAPI presentation_stream_SetCurrentPosition( IMFByteStream *iface, QWORD position )
+{
+    struct presentation_stream *impl = impl_from_IMFByteStream( iface );
+    TRACE( "iface %p, position %I64u.\n", iface, position );
+    EnterCriticalSection( &impl->cs );
+    impl->position = position;
+    LeaveCriticalSection( &impl->cs );
+    return S_OK;
+}
+
+static HRESULT WINAPI presentation_stream_IsEndOfStream( IMFByteStream *iface, BOOL *end )
+{
+    struct presentation_stream *impl = impl_from_IMFByteStream( iface );
+    TRACE( "iface %p, end %p.\n", iface, end );
+    EnterCriticalSection( &impl->cs );
+    *end = impl->position >= impl->length;
+    LeaveCriticalSection( &impl->cs );
+    return S_OK;
+}
+
+static HRESULT WINAPI presentation_stream_Read( IMFByteStream *iface, BYTE *buffer, ULONG size, ULONG *read )
+{
+    struct presentation_stream *impl = impl_from_IMFByteStream( iface );
+    UINT64 position;
+    HRESULT hr;
+
+    TRACE( "iface %p, buffer %p, size %lu, read %p.\n", iface, buffer, size, read );
+
+    EnterCriticalSection( &impl->cs );
+    position = impl->position;
+    hr = presentation_stream_read_at( impl, buffer, size, position, read );
+    impl->position = position + *read;
+    LeaveCriticalSection( &impl->cs );
+    return hr;
+}
+
+struct async_read
+{
+    IUnknown IUnknown_iface;
+    LONG ref;
+    ULONG read;
+};
+
+static HRESULT WINAPI async_read_QueryInterface( IUnknown *iface, REFIID riid, void **out )
+{
+    if (IsEqualIID( riid, &IID_IUnknown ))
+    {
+        *out = iface;
+        IUnknown_AddRef( iface );
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI async_read_AddRef( IUnknown *iface )
+{
+    struct async_read *op = CONTAINING_RECORD( iface, struct async_read, IUnknown_iface );
+    return InterlockedIncrement( &op->ref );
+}
+
+static ULONG WINAPI async_read_Release( IUnknown *iface )
+{
+    struct async_read *op = CONTAINING_RECORD( iface, struct async_read, IUnknown_iface );
+    ULONG ref = InterlockedDecrement( &op->ref );
+    if (!ref) free( op );
+    return ref;
+}
+
+static const IUnknownVtbl async_read_vtbl =
+{
+    async_read_QueryInterface,
+    async_read_AddRef,
+    async_read_Release,
+};
+
+static HRESULT WINAPI presentation_stream_BeginRead( IMFByteStream *iface, BYTE *buffer, ULONG size, IMFAsyncCallback *callback, IUnknown *state )
+{
+    struct async_read *op;
+    IMFAsyncResult *result;
+    HRESULT hr;
+
+    TRACE( "iface %p, buffer %p, size %lu, callback %p, state %p.\n", iface, buffer, size, callback, state );
+
+    if (!(op = calloc( 1, sizeof(*op) ))) return E_OUTOFMEMORY;
+    op->IUnknown_iface.lpVtbl = &async_read_vtbl;
+    op->ref = 1;
+
+    hr = presentation_stream_Read( iface, buffer, size, &op->read );
+    if (SUCCEEDED(MFCreateAsyncResult( &op->IUnknown_iface, callback, state, &result )))
+    {
+        /* the read is done; its status goes to the caller through the result */
+        IMFAsyncResult_SetStatus( result, hr );
+        MFInvokeCallback( result );
+        IMFAsyncResult_Release( result );
+        hr = S_OK;
+    }
+    else hr = E_OUTOFMEMORY;
+    IUnknown_Release( &op->IUnknown_iface );
+    return hr;
+}
+
+static HRESULT WINAPI presentation_stream_EndRead( IMFByteStream *iface, IMFAsyncResult *result, ULONG *read )
+{
+    struct async_read *op;
+    IUnknown *object;
+    HRESULT hr;
+
+    TRACE( "iface %p, result %p, read %p.\n", iface, result, read );
+
+    *read = 0;
+    if (FAILED(hr = IMFAsyncResult_GetObject( result, &object ))) return hr;
+    op = CONTAINING_RECORD( object, struct async_read, IUnknown_iface );
+    *read = op->read;
+    IUnknown_Release( object );
+    return IMFAsyncResult_GetStatus( result );
+}
+
+static HRESULT WINAPI presentation_stream_Write( IMFByteStream *iface, const BYTE *data, ULONG size, ULONG *written )
+{
+    WARN( "iface %p: read-only stream.\n", iface );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI presentation_stream_BeginWrite( IMFByteStream *iface, const BYTE *data, ULONG size, IMFAsyncCallback *callback, IUnknown *state )
+{
+    WARN( "iface %p: read-only stream.\n", iface );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI presentation_stream_EndWrite( IMFByteStream *iface, IMFAsyncResult *result, ULONG *written )
+{
+    WARN( "iface %p: read-only stream.\n", iface );
+    return E_NOTIMPL;
+}
+
+static HRESULT WINAPI presentation_stream_Seek( IMFByteStream *iface, MFBYTESTREAM_SEEK_ORIGIN origin, LONGLONG offset, DWORD flags, QWORD *current )
+{
+    struct presentation_stream *impl = impl_from_IMFByteStream( iface );
+    HRESULT hr = S_OK;
+
+    TRACE( "iface %p, origin %d, offset %I64d, flags %#lx, current %p.\n", iface, origin, offset, flags, current );
+
+    EnterCriticalSection( &impl->cs );
+    switch (origin)
+    {
+    case msoBegin: impl->position = offset; break;
+    case msoCurrent: impl->position += offset; break;
+    default: hr = E_INVALIDARG; break;
+    }
+    if (current) *current = impl->position;
+    LeaveCriticalSection( &impl->cs );
+    return hr;
+}
+
+static HRESULT WINAPI presentation_stream_Flush( IMFByteStream *iface )
+{
+    TRACE( "iface %p.\n", iface );
+    return S_OK;
+}
+
+static HRESULT WINAPI presentation_stream_Close( IMFByteStream *iface )
+{
+    TRACE( "iface %p.\n", iface );
+    return S_OK;
+}
+
+static const IMFByteStreamVtbl presentation_stream_vtbl =
+{
+    presentation_stream_QueryInterface,
+    presentation_stream_AddRef,
+    presentation_stream_Release,
+    presentation_stream_GetCapabilities,
+    presentation_stream_GetLength,
+    presentation_stream_SetLength,
+    presentation_stream_GetCurrentPosition,
+    presentation_stream_SetCurrentPosition,
+    presentation_stream_IsEndOfStream,
+    presentation_stream_Read,
+    presentation_stream_BeginRead,
+    presentation_stream_EndRead,
+    presentation_stream_Write,
+    presentation_stream_BeginWrite,
+    presentation_stream_EndWrite,
+    presentation_stream_Seek,
+    presentation_stream_Flush,
+    presentation_stream_Close,
+};
+
+/* Fetch a rendition's initialization segment and, if it is protected, its key. */
+static HRESULT rendition_init( struct adaptive_media_source *source, struct rendition *rendition, BYTE **init, SIZE_T *init_size )
+{
+    const struct hls_playlist *playlist = rendition->playlist;
+    SIZE_T size;
+    BYTE *key;
+    HRESULT hr;
+    int ret;
+
+    if (!playlist->map_uri)
+    {
+        FIXME( "Media playlist %s has no initialization segment (MPEG-TS segments are not supported).\n", debugstr_w( playlist->uri ) );
+        return E_NOTIMPL;
+    }
+    if (FAILED(hr = adaptive_media_source_download( source, AdaptiveMediaSourceResourceType_InitializationSegment,
+                                                    playlist->map_uri, init, init_size )))
+        return hr;
+    if ((ret = fmp4_clear_init( *init, *init_size, &rendition->track )))
+    {
+        ERR( "Failed to read initialization segment %s, error %d.\n", debugstr_w( playlist->map_uri ), ret );
+        return hresult_from_fmp4( ret );
+    }
+    if (!rendition->track.scheme || !rendition->track.is_protected) return S_OK;
+
+    if (!playlist->key_uri || strcmp( playlist->key_method, "SAMPLE-AES" ))
+    {
+        FIXME( "Protected track with key method %s is not supported.\n", debugstr_a( playlist->key_method ) );
+        return E_NOTIMPL;
+    }
+    if (FAILED(hr = adaptive_media_source_download( source, AdaptiveMediaSourceResourceType_Key, playlist->key_uri, &key, &size )))
+        return hr;
+    if (size != 16)
+    {
+        ERR( "Key of %Iu bytes, expected 16.\n", size );
+        hr = NTE_BAD_KEY;
+    }
+    else if (BCryptGenerateSymmetricKey( BCRYPT_AES_ECB_ALG_HANDLE, &rendition->key, NULL, 0, key, size, 0 ))
+        hr = NTE_BAD_KEY;
+    SecureZeroMemory( key, size );
+    free( key );
+    return hr;
+}
+
+static HRESULT presentation_stream_create( struct adaptive_media_source *source, IMFByteStream **out )
+{
+    const unsigned char *inits[2] = {0};
+    size_t init_sizes[2] = {0};
+    struct presentation_stream *impl;
+    double times[2] = {0};
+    UINT i, next[2] = {0}, total = 1;
+    BYTE *init;
+    SIZE_T init_size;
+    HRESULT hr = S_OK;
+    int ret;
+
+    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+    impl->IMFByteStream_iface.lpVtbl = &presentation_stream_vtbl;
+    impl->ref = 1;
+    impl->source = source;
+    IAdaptiveMediaSource_AddRef( &source->IAdaptiveMediaSource_iface );
+    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
+    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": presentation_stream.cs");
+
+    impl->renditions[impl->rendition_count++].playlist = &source->manifest.variants[source->variant].playlist;
+    if (source->audio >= 0) impl->renditions[impl->rendition_count++].playlist = &source->manifest.audios[source->audio].playlist;
+
+    for (i = 0; i < impl->rendition_count && SUCCEEDED(hr); i++)
+    {
+        if (SUCCEEDED(hr = rendition_init( source, &impl->renditions[i], &init, &init_size )))
+        {
+            inits[i] = init;
+            init_sizes[i] = init_size;
+            total += impl->renditions[i].playlist->segment_count;
+        }
+    }
+    if (SUCCEEDED(hr) && (ret = fmp4_merge_inits( inits, init_sizes, impl->rendition_count, &impl->init, &impl->init_size )))
+        hr = hresult_from_fmp4( ret );
+    for (i = 0; i < impl->rendition_count; i++) free( (void *)inits[i] );
+
+    /* the parts: the merged initialization segment, then the media segments in presentation order */
+    if (SUCCEEDED(hr) && !(impl->parts = calloc( total, sizeof(*impl->parts) ))) hr = E_OUTOFMEMORY;
+    if (SUCCEEDED(hr))
+    {
+        impl->parts[0].size = impl->init_size;
+        impl->parts[0].rendition = -1;
+        impl->part_count = 1;
+        impl->length = impl->init_size;
+    }
+    while (SUCCEEDED(hr) && impl->part_count < total)
+    {
+        struct stream_part *part = &impl->parts[impl->part_count];
+        const struct hls_playlist *playlist;
+        int r = -1;
+
+        for (i = 0; i < impl->rendition_count; i++)
+        {
+            if (next[i] >= impl->renditions[i].playlist->segment_count) continue;
+            if (r < 0 || times[i] < times[r]) r = i;
+        }
+        playlist = impl->renditions[r].playlist;
+        part->rendition = r;
+        part->segment = next[r];
+        part->offset = impl->length;
+        if (FAILED(hr = uri_file_size( playlist->segments[part->segment].uri, &part->size ))) break;
+        times[r] += playlist->segments[next[r]++].duration;
+        impl->length += part->size;
+        impl->part_count++;
+    }
+
+    if (FAILED(hr))
+    {
+        WARN( "Failed to create the presentation stream, hr %#lx.\n", hr );
+        IMFByteStream_Release( &impl->IMFByteStream_iface );
+        return hr;
+    }
+
+    TRACE( "Presentation stream %p: %u renditions, %u parts, %I64u bytes.\n", impl, impl->rendition_count, impl->part_count, impl->length );
+    *out = &impl->IMFByteStream_iface;
+    return S_OK;
+}
+
+/* Stage 2 diagnostic: decode the start of the presentation with Media Foundation and report how it went. */
+static void presentation_check_decode( IMFByteStream *stream )
+{
+    UINT video_frames = 0, audio_samples = 0, errors = 0, i;
+    IMFSourceResolver *resolver = NULL;
+    IMFMediaSource *media_source = NULL;
+    IMFSourceReader *reader = NULL;
+    MF_OBJECT_TYPE object_type;
+    UINT32 width = 0, height = 0;
+    IUnknown *object = NULL;
+    LONGLONG last_time = 0;
+    HRESULT hr;
+
+    if (FAILED(hr = MFStartup( MF_VERSION, MFSTARTUP_FULL ))) goto done;
+    if (FAILED(hr = MFCreateSourceResolver( &resolver ))) goto done;
+    if (FAILED(hr = IMFSourceResolver_CreateObjectFromByteStream( resolver, stream, L"adaptive.mp4", MF_RESOLUTION_MEDIASOURCE,
+                                                                  NULL, &object_type, &object )))
+        goto done;
+    if (FAILED(hr = IUnknown_QueryInterface( object, &IID_IMFMediaSource, (void **)&media_source ))) goto done;
+    if (FAILED(hr = MFCreateSourceReaderFromMediaSource( media_source, NULL, &reader ))) goto done;
+
+    for (i = 0; ; i++)
+    {
+        IMFMediaType *native, *output;
+        GUID major;
+
+        if (FAILED(IMFSourceReader_GetNativeMediaType( reader, i, 0, &native ))) break;
+        IMFMediaType_GetMajorType( native, &major );
+        if (SUCCEEDED(MFCreateMediaType( &output )))
+        {
+            IMFMediaType_SetGUID( output, &MF_MT_MAJOR_TYPE, &major );
+            if (IsEqualGUID( &major, &MFMediaType_Video ))
+            {
+                UINT64 frame_size = 0;
+                IMFMediaType_GetUINT64( native, &MF_MT_FRAME_SIZE, &frame_size );
+                width = frame_size >> 32;
+                height = (UINT32)frame_size;
+                IMFMediaType_SetGUID( output, &MF_MT_SUBTYPE, &MFVideoFormat_NV12 );
+            }
+            else IMFMediaType_SetGUID( output, &MF_MT_SUBTYPE, &MFAudioFormat_Float );
+            hr = IMFSourceReader_SetCurrentMediaType( reader, i, NULL, output );
+            if (FAILED(hr)) WARN( "stream %u: SetCurrentMediaType hr %#lx.\n", i, hr );
+            IMFMediaType_Release( output );
+        }
+        IMFMediaType_Release( native );
+    }
+
+    for (i = 0; i < 1000 && video_frames < 120; i++)
+    {
+        DWORD index, flags;
+        IMFSample *sample = NULL;
+        LONGLONG time;
+
+        hr = IMFSourceReader_ReadSample( reader, MF_SOURCE_READER_ANY_STREAM, 0, &index, &flags, &time, &sample );
+        if (FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR)) { errors++; break; }
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
+        if (!sample) continue;
+        if (index == 0) video_frames++;
+        else audio_samples++;
+        last_time = time;
+        IMFSample_Release( sample );
+    }
+
+done:
+    FIXME( "Stage 2 decode check: hr %#lx, video %ux%u, %u video frames and %u audio buffers decoded up to %.3f s, %u errors.\n",
+           hr, width, height, video_frames, audio_samples, last_time / 1e7, errors );
+    if (reader) IMFSourceReader_Release( reader );
+    if (media_source)
+    {
+        IMFMediaSource_Shutdown( media_source );
+        IMFMediaSource_Release( media_source );
+    }
+    if (object) IUnknown_Release( object );
+    if (resolver) IMFSourceResolver_Release( resolver );
+    MFShutdown();
+}
+
 static void CALLBACK adaptive_media_source_open_cb( TP_CALLBACK_INSTANCE *instance, void *context )
 {
     struct adaptive_media_source *impl = context;
-    struct hls_playlist *playlists[2];
-    UINT i, count = 0;
-    SIZE_T size;
-    BYTE *data;
+    IMFByteStream *stream;
+    HRESULT hr;
 
-    playlists[count++] = &impl->manifest.variants[impl->variant].playlist;
-    if (impl->audio >= 0) playlists[count++] = &impl->manifest.audios[impl->audio].playlist;
-
-    for (i = 0; i < count; i++)
+    if (SUCCEEDED(hr = presentation_stream_create( impl, &stream )))
     {
-        if (playlists[i]->map_uri && SUCCEEDED(adaptive_media_source_download( impl, AdaptiveMediaSourceResourceType_InitializationSegment, playlists[i]->map_uri, &data, &size )))
-            free( data );
-        if (playlists[i]->key_uri && SUCCEEDED(adaptive_media_source_download( impl, AdaptiveMediaSourceResourceType_Key, playlists[i]->key_uri, &data, &size )))
-        {
-            if (size != 16) WARN( "Unexpected key size %Iu.\n", size );
-            SecureZeroMemory( data, size );
-            free( data );
-        }
+        presentation_check_decode( stream );
+        IMFByteStream_Release( stream );
     }
+    else ERR( "Failed to open %s, hr %#lx.\n", debugstr_w( impl->uri ), hr );
 
     FIXME( "Playback of %s is not implemented yet.\n", debugstr_w( impl->uri ) );
     IAdaptiveMediaSource_Release( &impl->IAdaptiveMediaSource_iface );
