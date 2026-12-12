@@ -17,14 +17,17 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include <math.h>
+
 #include "private.h"
 #include "robuffer.h"
 #include "bcrypt.h"
 #include "mfapi.h"
 #include "mfidl.h"
-#include "mfreadwrite.h"
 #include "mferror.h"
 #include "fmp4.h"
+
+#define BOX(a, b, c, d) (((unsigned int)(a) << 24) | ((b) << 16) | ((c) << 8) | (d))
 
 #include "wine/debug.h"
 
@@ -254,6 +257,7 @@ struct hls_variant
 {
     UINT bandwidth;
     UINT width, height;
+    double frame_rate;
     char codecs[128];
     char audio_group[64];
     struct hls_playlist playlist;
@@ -450,6 +454,7 @@ static HRESULT hls_parse_manifest( struct hls_manifest *manifest, const WCHAR *u
             memset( pending, 0, sizeof(*pending) );
             if (hls_get_attribute( line + 18, "BANDWIDTH", value, sizeof(value) )) pending->bandwidth = atoi( value );
             if (hls_get_attribute( line + 18, "RESOLUTION", value, sizeof(value) )) sscanf( value, "%ux%u", &pending->width, &pending->height );
+            if (hls_get_attribute( line + 18, "FRAME-RATE", value, sizeof(value) )) pending->frame_rate = atof( value );
             hls_get_attribute( line + 18, "CODECS", pending->codecs, sizeof(pending->codecs) );
             hls_get_attribute( line + 18, "AUDIO", pending->audio_group, sizeof(pending->audio_group) );
         }
@@ -2383,114 +2388,85 @@ static HRESULT presentation_stream_create( struct adaptive_media_source *source,
     return S_OK;
 }
 
-/* Stage 2 diagnostic: decode the start of the presentation with Media Foundation and report how it went. */
-static void presentation_check_decode( IMFByteStream *stream )
+static void frame_rate_ratio( double rate, UINT32 *numerator, UINT32 *denominator )
 {
-    UINT video_frames = 0, audio_samples = 0, errors = 0, i;
-    IMFSourceResolver *resolver = NULL;
-    IMFMediaSource *media_source = NULL;
-    IMFSourceReader *reader = NULL;
-    MF_OBJECT_TYPE object_type;
-    UINT32 width = 0, height = 0;
-    IUnknown *object = NULL;
-    LONGLONG last_time = 0;
-    HRESULT hr;
+    static const UINT32 ntsc[] = {24, 30, 48, 60, 120};
+    UINT32 i, a, b, t;
 
-    if (FAILED(hr = MFStartup( MF_VERSION, MFSTARTUP_FULL ))) goto done;
-    if (FAILED(hr = MFCreateSourceResolver( &resolver ))) goto done;
-    if (FAILED(hr = IMFSourceResolver_CreateObjectFromByteStream( resolver, stream, L"adaptive.mp4", MF_RESOLUTION_MEDIASOURCE,
-                                                                  NULL, &object_type, &object )))
-        goto done;
-    if (FAILED(hr = IUnknown_QueryInterface( object, &IID_IMFMediaSource, (void **)&media_source ))) goto done;
-    if (FAILED(hr = MFCreateSourceReaderFromMediaSource( media_source, NULL, &reader ))) goto done;
-
-    for (i = 0; ; i++)
+    *numerator = 0;
+    *denominator = 1;
+    if (rate <= 0) return;
+    for (i = 0; i < ARRAY_SIZE(ntsc); i++)
     {
-        IMFMediaType *native, *output;
-        GUID major;
-
-        if (FAILED(IMFSourceReader_GetNativeMediaType( reader, i, 0, &native ))) break;
-        IMFMediaType_GetMajorType( native, &major );
-        if (SUCCEEDED(MFCreateMediaType( &output )))
+        if (fabs( rate - ntsc[i] * 1000.0 / 1001.0 ) < 0.01)
         {
-            IMFMediaType_SetGUID( output, &MF_MT_MAJOR_TYPE, &major );
-            if (IsEqualGUID( &major, &MFMediaType_Video ))
-            {
-                UINT64 frame_size = 0;
-                IMFMediaType_GetUINT64( native, &MF_MT_FRAME_SIZE, &frame_size );
-                width = frame_size >> 32;
-                height = (UINT32)frame_size;
-                IMFMediaType_SetGUID( output, &MF_MT_SUBTYPE, &MFVideoFormat_NV12 );
-            }
-            else IMFMediaType_SetGUID( output, &MF_MT_SUBTYPE, &MFAudioFormat_Float );
-            hr = IMFSourceReader_SetCurrentMediaType( reader, i, NULL, output );
-            if (FAILED(hr)) WARN( "stream %u: SetCurrentMediaType hr %#lx.\n", i, hr );
-            IMFMediaType_Release( output );
+            *numerator = ntsc[i] * 1000;
+            *denominator = 1001;
+            return;
         }
-        IMFMediaType_Release( native );
     }
-
-    for (i = 0; i < 1000 && video_frames < 120; i++)
-    {
-        DWORD index, flags;
-        IMFSample *sample = NULL;
-        LONGLONG time;
-
-        hr = IMFSourceReader_ReadSample( reader, MF_SOURCE_READER_ANY_STREAM, 0, &index, &flags, &time, &sample );
-        if (FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR)) { errors++; break; }
-        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
-        if (!sample) continue;
-        if (index == 0) video_frames++;
-        else audio_samples++;
-        last_time = time;
-        IMFSample_Release( sample );
-    }
-
-done:
-    FIXME( "Stage 2 decode check: hr %#lx, video %ux%u, %u video frames and %u audio buffers decoded up to %.3f s, %u errors.\n",
-           hr, width, height, video_frames, audio_samples, last_time / 1e7, errors );
-    if (reader) IMFSourceReader_Release( reader );
-    if (media_source)
-    {
-        IMFMediaSource_Shutdown( media_source );
-        IMFMediaSource_Release( media_source );
-    }
-    if (object) IUnknown_Release( object );
-    if (resolver) IMFSourceResolver_Release( resolver );
-    MFShutdown();
+    *numerator = rate * 1000 + 0.5;
+    *denominator = 1000;
+    for (a = *numerator, b = *denominator; b; t = a % b, a = b, b = t) ;
+    *numerator /= a;
+    *denominator /= a;
 }
 
-static void CALLBACK adaptive_media_source_open_cb( TP_CALLBACK_INSTANCE *instance, void *context )
-{
-    struct adaptive_media_source *impl = context;
-    IMFByteStream *stream;
-    HRESULT hr;
-
-    if (SUCCEEDED(hr = presentation_stream_create( impl, &stream )))
-    {
-        presentation_check_decode( stream );
-        IMFByteStream_Release( stream );
-    }
-    else ERR( "Failed to open %s, hr %#lx.\n", debugstr_w( impl->uri ), hr );
-
-    FIXME( "Playback of %s is not implemented yet.\n", debugstr_w( impl->uri ) );
-    IAdaptiveMediaSource_Release( &impl->IAdaptiveMediaSource_iface );
-}
-
-HRESULT adaptive_media_source_open( IAdaptiveMediaSource *iface )
+HRESULT adaptive_media_source_create_stream( IAdaptiveMediaSource *iface, IMFByteStream **stream, struct presentation_info *info )
 {
     struct adaptive_media_source *impl = unsafe_impl_from_IAdaptiveMediaSource( iface );
+    struct presentation_stream *presentation;
+    const struct hls_variant *variant;
+    IMFByteStream *byte_stream;
+    HRESULT hr;
+    UINT i;
 
-    TRACE( "iface %p.\n", iface );
+    TRACE( "iface %p, stream %p, info %p.\n", iface, stream, info );
 
+    *stream = NULL;
+    memset( info, 0, sizeof(*info) );
     if (!impl) return E_INVALIDARG;
+    if (impl->closed) return RO_E_CLOSED;
 
-    IAdaptiveMediaSource_AddRef( iface );
-    if (!TrySubmitThreadpoolCallback( adaptive_media_source_open_cb, impl, NULL ))
+    if (FAILED(hr = presentation_stream_create( impl, &byte_stream )))
     {
-        IAdaptiveMediaSource_Release( iface );
-        return HRESULT_FROM_WIN32( GetLastError() );
+        ERR( "Failed to open %s, hr %#lx.\n", debugstr_w( impl->uri ), hr );
+        return hr;
     }
+    presentation = impl_from_IMFByteStream( byte_stream );
+    variant = &impl->manifest.variants[impl->variant];
+
+    for (i = 0; i < presentation->rendition_count; i++)
+    {
+        const struct fmp4_track *track = &presentation->renditions[i].track;
+        if (track->handler == BOX('v','i','d','e') && !info->has_video)
+        {
+            info->has_video = TRUE;
+            info->width = track->width ? track->width : variant->width;
+            info->height = track->height ? track->height : variant->height;
+            info->video_bitrate = variant->bandwidth;
+            frame_rate_ratio( variant->frame_rate, &info->frame_rate_numerator, &info->frame_rate_denominator );
+        }
+        else if (track->handler == BOX('s','o','u','n') && !info->has_audio)
+        {
+            info->has_audio = TRUE;
+            info->channels = track->channels;
+            info->sample_rate = track->sample_rate;
+            info->bits_per_sample = track->sample_size;
+        }
+    }
+    if (impl->audio >= 0)
+    {
+        const struct hls_audio *audio = &impl->manifest.audios[impl->audio];
+        MultiByteToWideChar( CP_UTF8, 0, audio->language, -1, info->audio_language, ARRAY_SIZE(info->audio_language) );
+        MultiByteToWideChar( CP_UTF8, 0, audio->name, -1, info->audio_name, ARRAY_SIZE(info->audio_name) );
+    }
+    info->duration.Duration = variant->playlist.duration * 10000000.0;
+
+    TRACE( "%s: video %d %ux%u at %u/%u fps, audio %d %u channels %u Hz, duration %.3f s.\n", debugstr_w( impl->uri ),
+           info->has_video, info->width, info->height, info->frame_rate_numerator, info->frame_rate_denominator,
+           info->has_audio, info->channels, info->sample_rate, info->duration.Duration / 1e7 );
+    *stream = byte_stream;
     return S_OK;
 }
 

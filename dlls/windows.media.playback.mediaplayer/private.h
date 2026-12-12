@@ -45,6 +45,7 @@
 #include "windows.media.playback.h"
 #include "windows.media.streaming.adaptive.h"
 #include "systemmediatransportcontrolsinterop.h"
+#include "mfidl.h"
 
 #include "wine/list.h"
 
@@ -65,11 +66,27 @@ HRESULT async_operation_inspectable_create( const GUID *iid, IUnknown *invoker, 
 /* source.c */
 IAdaptiveMediaSource *media_source_get_adaptive( IMediaSource2 *source );
 
+/* What the player reports about a presentation before it plays. */
+struct presentation_info
+{
+    BOOL has_video;
+    UINT32 width, height;
+    UINT32 frame_rate_numerator, frame_rate_denominator;
+    UINT32 video_bitrate;
+    BOOL has_audio;
+    UINT32 channels, sample_rate, bits_per_sample;
+    UINT32 audio_bitrate;
+    WCHAR audio_language[32];
+    WCHAR audio_name[64];
+    TimeSpan duration;
+};
+
 /* item.c */
 IMediaSource2 *media_playback_item_get_source( IMediaPlaybackItem *item );
+void media_playback_item_set_tracks( IMediaPlaybackItem *item, const struct presentation_info *info );
 
 /* adaptive.c */
-HRESULT adaptive_media_source_open( IAdaptiveMediaSource *source );
+HRESULT adaptive_media_source_create_stream( IAdaptiveMediaSource *source, IMFByteStream **stream, struct presentation_info *info );
 
 /* Create a Windows.Foundation.Uri from a string. */
 HRESULT create_uri( const WCHAR *str, IUriRuntimeClass **uri );
