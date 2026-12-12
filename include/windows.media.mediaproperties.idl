@@ -30,6 +30,8 @@ import "windows.storage.idl";
 import "windows.storage.streams.idl";
 
 namespace Windows.Media.MediaProperties {
+    typedef enum StereoscopicVideoPackingMode StereoscopicVideoPackingMode;
+
     interface IAudioEncodingProperties;
     interface IAudioEncodingProperties2;
     interface IAudioEncodingProperties3;
@@ -68,6 +70,16 @@ namespace Windows.Media.MediaProperties {
         interface Windows.Foundation.Collections.IMap<GUID, IInspectable *>;
         interface Windows.Foundation.Collections.IMapView<GUID, IInspectable *>;
     }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0)
+    ]
+    enum StereoscopicVideoPackingMode
+    {
+        None       = 0,
+        SideBySide = 1,
+        TopBottom  = 2,
+    };
 
     [
         contract(Windows.Foundation.UniversalApiContract, 1.0),

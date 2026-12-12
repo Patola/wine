@@ -919,6 +919,7 @@ SOURCES = \
 	windows.media.render.idl \
 	windows.media.speechrecognition.idl \
 	windows.media.speechsynthesis.idl \
+	windows.media.streaming.adaptive.idl \
 	windows.media.transcoding.idl \
 	windows.networking.connectivity.idl \
 	windows.networking.idl \

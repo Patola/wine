@@ -38,21 +38,297 @@ import "windows.media.faceanalysis.idl";
 import "windows.media.mediaproperties.idl";
 /* import "windows.media.playback.idl"; */
 /* import "windows.media.protection.idl"; */
-/* import "windows.media.streaming.adaptive.idl"; */
+import "windows.media.streaming.adaptive.idl";
 /* import "windows.networking.backgroundtransfer.idl"; */
 import "windows.storage.idl";
 import "windows.storage.fileproperties.idl";
 import "windows.storage.streams.idl";
 import "windows.ui.idl";
 
+/* IMediaSource is defined in windows.media.streaming.adaptive.idl. */
+
+namespace Windows.Media.Playback {
+    interface IMediaPlaybackSource;
+
+    /* Defined here rather than in windows.media.playback.idl, which imports this file. */
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        uuid(ef9dc2bc-9317-4696-b051-2bad643177b5)
+    ]
+    interface IMediaPlaybackSource : IInspectable
+    {
+    }
+}
+
 namespace Windows.Media.Core {
-    interface IMediaSource;
+    typedef enum MediaTrackKind MediaTrackKind;
+    typedef enum TimedMetadataKind TimedMetadataKind;
+
+    interface IAudioTrack;
+    interface IMediaSource2;
+    interface IMediaSourceOpenOperationCompletedEventArgs;
+    interface IMediaSourceStatics;
+    interface IMediaTrack;
+    interface ISingleSelectMediaTrackList;
+    interface ITimedMetadataTrack;
+    interface ITimedMetadataTrack2;
+    interface IVideoTrack;
+
+    runtimeclass AudioTrack;
+    runtimeclass MediaSource;
+    runtimeclass MediaSourceOpenOperationCompletedEventArgs;
+    runtimeclass TimedMetadataTrack;
+    runtimeclass VideoTrack;
+
+    declare {
+        interface Windows.Foundation.Collections.IIterable<Windows.Media.Core.AudioTrack *>;
+        interface Windows.Foundation.Collections.IIterator<Windows.Media.Core.AudioTrack *>;
+        interface Windows.Foundation.Collections.IVectorView<Windows.Media.Core.AudioTrack *>;
+        interface Windows.Foundation.Collections.IIterable<Windows.Media.Core.VideoTrack *>;
+        interface Windows.Foundation.Collections.IIterator<Windows.Media.Core.VideoTrack *>;
+        interface Windows.Foundation.Collections.IVectorView<Windows.Media.Core.VideoTrack *>;
+        interface Windows.Foundation.Collections.IIterable<Windows.Media.Core.TimedMetadataTrack *>;
+        interface Windows.Foundation.Collections.IIterator<Windows.Media.Core.TimedMetadataTrack *>;
+        interface Windows.Foundation.Collections.IVectorView<Windows.Media.Core.TimedMetadataTrack *>;
+        interface Windows.Foundation.TypedEventHandler<Windows.Media.Core.MediaSource *, Windows.Media.Core.MediaSourceOpenOperationCompletedEventArgs *>;
+        interface Windows.Foundation.TypedEventHandler<Windows.Media.Core.ISingleSelectMediaTrackList *, IInspectable *>;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0)
+    ]
+    enum MediaTrackKind
+    {
+        Audio         = 0,
+        Video         = 1,
+        TimedMetadata = 2,
+    };
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0)
+    ]
+    enum TimedMetadataKind
+    {
+        Caption       = 0,
+        Chapter       = 1,
+        Custom        = 2,
+        Data          = 3,
+        Description   = 4,
+        Subtitle      = 5,
+        [contract(Windows.Foundation.UniversalApiContract, 8.0)]
+        ImageSubtitle = 6,
+        [contract(Windows.Foundation.UniversalApiContract, 8.0)]
+        Speech        = 7,
+    };
 
     [
         contract(Windows.Foundation.UniversalApiContract, 1.0),
-        uuid(e7bfb599-a09d-4c21-bcdf-20af4f86b3d9)
+        uuid(03e1fafc-c931-491a-b46b-c10ee8c256b7)
     ]
-    interface IMediaSource : IInspectable
+    interface IMediaTrack : IInspectable
     {
+        [propget] HRESULT Id([out, retval] HSTRING *value);
+        [propget] HRESULT Language([out, retval] HSTRING *value);
+        [propget] HRESULT TrackKind([out, retval] Windows.Media.Core.MediaTrackKind *value);
+        [propput] HRESULT Label([in] HSTRING value);
+        [propget] HRESULT Label([out, retval] HSTRING *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Media.Core.AudioTrack),
+        uuid(f23b6e77-3ef7-40de-b943-068b1321701d)
+    ]
+    interface IAudioTrack : IInspectable
+    {
+        /* handler is a TypedEventHandler<AudioTrack, AudioTrackOpenFailedEventArgs> */
+        HRESULT add_OpenFailed([in] IInspectable *handler, [out, retval] EventRegistrationToken *token);
+        HRESULT remove_OpenFailed([in] EventRegistrationToken token);
+        /* Windows.Media.MediaProperties.AudioEncodingProperties (windows.media.mediaproperties.idl imports this file) */
+        HRESULT GetEncodingProperties([out, retval] IInspectable **value);
+        /* Windows.Media.Playback.MediaPlaybackItem */
+        [propget] HRESULT PlaybackItem([out, retval] IInspectable **value);
+        [propget] HRESULT Name([out, retval] HSTRING *value);
+        /* Windows.Media.Core.AudioTrackSupportInfo */
+        [propget] HRESULT SupportInfo([out, retval] IInspectable **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Media.Core.VideoTrack),
+        uuid(99f3b7f3-e298-4396-bb6a-a51be6a2a20a)
+    ]
+    interface IVideoTrack : IInspectable
+    {
+        /* handler is a TypedEventHandler<VideoTrack, VideoTrackOpenFailedEventArgs> */
+        HRESULT add_OpenFailed([in] IInspectable *handler, [out, retval] EventRegistrationToken *token);
+        HRESULT remove_OpenFailed([in] EventRegistrationToken token);
+        /* Windows.Media.MediaProperties.VideoEncodingProperties (windows.media.mediaproperties.idl imports this file) */
+        HRESULT GetEncodingProperties([out, retval] IInspectable **value);
+        /* Windows.Media.Playback.MediaPlaybackItem */
+        [propget] HRESULT PlaybackItem([out, retval] IInspectable **value);
+        [propget] HRESULT Name([out, retval] HSTRING *value);
+        /* Windows.Media.Core.VideoTrackSupportInfo */
+        [propget] HRESULT SupportInfo([out, retval] IInspectable **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        uuid(77206f1f-c34f-494f-8077-2bad9ff4ecf1)
+    ]
+    interface ISingleSelectMediaTrackList : IInspectable
+    {
+        [eventadd] HRESULT SelectedIndexChanged(
+            [in] Windows.Foundation.TypedEventHandler<Windows.Media.Core.ISingleSelectMediaTrackList *, IInspectable *> *handler,
+            [out, retval] EventRegistrationToken *token);
+        [eventremove] HRESULT SelectedIndexChanged([in] EventRegistrationToken token);
+        [propput] HRESULT SelectedIndex([in] INT32 value);
+        [propget] HRESULT SelectedIndex([out, retval] INT32 *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Media.Core.TimedMetadataTrack),
+        uuid(9e6aed9e-f67a-49a9-b330-cf03b0e9cf07)
+    ]
+    interface ITimedMetadataTrack : IInspectable
+    {
+        /* handler is a TypedEventHandler<TimedMetadataTrack, MediaCueEventArgs> */
+        HRESULT add_CueEntered([in] IInspectable *handler, [out, retval] EventRegistrationToken *token);
+        HRESULT remove_CueEntered([in] EventRegistrationToken token);
+        /* handler is a TypedEventHandler<TimedMetadataTrack, MediaCueEventArgs> */
+        HRESULT add_CueExited([in] IInspectable *handler, [out, retval] EventRegistrationToken *token);
+        HRESULT remove_CueExited([in] EventRegistrationToken token);
+        /* handler is a TypedEventHandler<TimedMetadataTrack, TimedMetadataTrackFailedEventArgs> */
+        HRESULT add_TrackFailed([in] IInspectable *handler, [out, retval] EventRegistrationToken *token);
+        HRESULT remove_TrackFailed([in] EventRegistrationToken token);
+        /* IVectorView<IMediaCue> */
+        [propget] HRESULT Cues([out, retval] IInspectable **value);
+        /* IVectorView<IMediaCue> */
+        [propget] HRESULT ActiveCues([out, retval] IInspectable **value);
+        [propget] HRESULT TimedMetadataKind([out, retval] Windows.Media.Core.TimedMetadataKind *value);
+        [propget] HRESULT DispatchType([out, retval] HSTRING *value);
+        /* cue is an IMediaCue */
+        HRESULT AddCue([in] IInspectable *cue);
+        HRESULT RemoveCue([in] IInspectable *cue);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Media.Core.TimedMetadataTrack),
+        uuid(21b4b648-9f9d-40ba-a8f3-1a92753aef0b)
+    ]
+    interface ITimedMetadataTrack2 : IInspectable
+    {
+        /* Windows.Media.Playback.MediaPlaybackItem */
+        [propget] HRESULT PlaybackItem([out, retval] IInspectable **value);
+        [propget] HRESULT Name([out, retval] HSTRING *value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Media.Core.MediaSourceOpenOperationCompletedEventArgs),
+        uuid(fc682ceb-e281-477c-a8e0-1acd654114c8)
+    ]
+    interface IMediaSourceOpenOperationCompletedEventArgs : IInspectable
+    {
+        /* Windows.Media.Core.MediaSourceError */
+        [propget] HRESULT Error([out, retval] IInspectable **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Media.Core.MediaSource),
+        uuid(2eb61048-655f-4c37-b813-b4e45dfa0abe)
+    ]
+    interface IMediaSource2 : IInspectable
+    {
+        [eventadd] HRESULT OpenOperationCompleted(
+            [in] Windows.Foundation.TypedEventHandler<Windows.Media.Core.MediaSource *, Windows.Media.Core.MediaSourceOpenOperationCompletedEventArgs *> *handler,
+            [out, retval] EventRegistrationToken *token);
+        [eventremove] HRESULT OpenOperationCompleted([in] EventRegistrationToken token);
+        [propget] HRESULT CustomProperties([out, retval] Windows.Foundation.Collections.ValueSet **value);
+        [propget] HRESULT Duration([out, retval] Windows.Foundation.IReference<Windows.Foundation.TimeSpan> **value);
+        [propget] HRESULT IsOpen([out, retval] boolean *value);
+        /* IObservableVector<TimedTextSource> */
+        [propget] HRESULT ExternalTimedTextSources([out, retval] IInspectable **value);
+        /* IObservableVector<TimedMetadataTrack> */
+        [propget] HRESULT ExternalTimedMetadataTracks([out, retval] IInspectable **value);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        exclusiveto(Windows.Media.Core.MediaSource),
+        uuid(f77d6fa4-4652-410e-b1d8-e9a5e245a45c)
+    ]
+    interface IMediaSourceStatics : IInspectable
+    {
+        HRESULT CreateFromAdaptiveMediaSource([in] Windows.Media.Streaming.Adaptive.AdaptiveMediaSource *source,
+            [out, retval] Windows.Media.Core.MediaSource **result);
+        /* source is a Windows.Media.Core.MediaStreamSource */
+        HRESULT CreateFromMediaStreamSource([in] IInspectable *source, [out, retval] Windows.Media.Core.MediaSource **result);
+        /* source is a Windows.Media.Core.MseStreamSource */
+        HRESULT CreateFromMseStreamSource([in] IInspectable *source, [out, retval] Windows.Media.Core.MediaSource **result);
+        HRESULT CreateFromIMediaSource([in] Windows.Media.Core.IMediaSource *source, [out, retval] Windows.Media.Core.MediaSource **result);
+        HRESULT CreateFromStorageFile([in] Windows.Storage.IStorageFile *file, [out, retval] Windows.Media.Core.MediaSource **result);
+        HRESULT CreateFromStream([in] Windows.Storage.Streams.IRandomAccessStream *stream, [in] HSTRING content_type,
+            [out, retval] Windows.Media.Core.MediaSource **result);
+        HRESULT CreateFromStreamReference([in] Windows.Storage.Streams.IRandomAccessStreamReference *stream, [in] HSTRING content_type,
+            [out, retval] Windows.Media.Core.MediaSource **result);
+        HRESULT CreateFromUri([in] Windows.Foundation.Uri *uri, [out, retval] Windows.Media.Core.MediaSource **result);
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass AudioTrack
+    {
+        [default] interface Windows.Media.Core.IMediaTrack;
+        interface Windows.Media.Core.IAudioTrack;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass VideoTrack
+    {
+        [default] interface Windows.Media.Core.IMediaTrack;
+        interface Windows.Media.Core.IVideoTrack;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass TimedMetadataTrack
+    {
+        [default] interface Windows.Media.Core.ITimedMetadataTrack;
+        interface Windows.Media.Core.IMediaTrack;
+        interface Windows.Media.Core.ITimedMetadataTrack2;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile)
+    ]
+    runtimeclass MediaSourceOpenOperationCompletedEventArgs
+    {
+        [default] interface Windows.Media.Core.IMediaSourceOpenOperationCompletedEventArgs;
+    }
+
+    [
+        contract(Windows.Foundation.UniversalApiContract, 1.0),
+        marshaling_behavior(agile),
+        static(Windows.Media.Core.IMediaSourceStatics, Windows.Foundation.UniversalApiContract, 1.0),
+        threading(both)
+    ]
+    runtimeclass MediaSource
+    {
+        [default] interface Windows.Media.Core.IMediaSource2;
+        interface Windows.Foundation.IClosable;
+        interface Windows.Media.Core.IMediaSource;
+        interface Windows.Media.Playback.IMediaPlaybackSource;
     }
 }

@@ -33,10 +33,47 @@
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_Foundation_Collections
 #include "windows.foundation.h"
+#define WIDL_using_Windows_Devices_Enumeration
+#define WIDL_using_Windows_Graphics_DirectX_Direct3D11
 #define WIDL_using_Windows_Media
+#define WIDL_using_Windows_Media_Core
+#define WIDL_using_Windows_Media_MediaProperties
 #define WIDL_using_Windows_Media_Playback
+#define WIDL_using_Windows_Media_Streaming_Adaptive
+#define WIDL_using_Windows_Storage
+#define WIDL_using_Windows_Storage_Streams
 #include "windows.media.playback.h"
+#include "windows.media.streaming.adaptive.h"
 #include "systemmediatransportcontrolsinterop.h"
+
+#include "wine/list.h"
+
+#include "async_private.h"
+
+extern IActivationFactory *media_source_factory;
+extern IActivationFactory *media_playback_item_factory;
+extern IActivationFactory *adaptive_media_source_factory;
+
+HRESULT typed_event_handlers_append( struct list *list, ITypedEventHandler_IInspectable_IInspectable *handler, EventRegistrationToken *token );
+HRESULT typed_event_handlers_remove( struct list *list, EventRegistrationToken *token );
+HRESULT typed_event_handlers_notify( struct list *list, IInspectable *sender, IInspectable *args );
+HRESULT typed_event_handlers_clear( struct list *list );
+
+HRESULT async_operation_inspectable_create( const GUID *iid, IUnknown *invoker, IUnknown *param, async_operation_callback callback,
+                                            IAsyncOperation_IInspectable **out );
+
+/* source.c */
+IAdaptiveMediaSource *media_source_get_adaptive( IMediaSource2 *source );
+
+/* item.c */
+IMediaSource2 *media_playback_item_get_source( IMediaPlaybackItem *item );
+
+/* adaptive.c */
+HRESULT adaptive_media_source_open( IAdaptiveMediaSource *source );
+
+/* Create a Windows.Foundation.Uri from a string. */
+HRESULT create_uri( const WCHAR *str, IUriRuntimeClass **uri );
+const char *debugstr_uri( IUriRuntimeClass *uri );
 
 #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
     static inline impl_type *impl_from( iface_type *iface )                                        \
@@ -75,5 +112,7 @@
     }
 #define DEFINE_IINSPECTABLE( pfx, iface_type, impl_type, base_iface )                              \
     DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from_##iface_type, iface_type##_iface, &impl->base_iface )
+#define DEFINE_IINSPECTABLE_OUTER( pfx, iface_type, impl_type, outer_iface )                       \
+    DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from_##iface_type, iface_type##_iface, impl->outer_iface )
 
 #endif
