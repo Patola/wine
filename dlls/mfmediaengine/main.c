@@ -2265,6 +2265,15 @@ static HRESULT WINAPI media_engine_Play(IMFMediaEngineEx *iface)
     {
         IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_PURGEQUEUEDEVENTS, 0, 0);
 
+        /* Like HTML5's play(), playback that has ended starts again from the beginning, unless a
+         * seek already chose where it goes on. */
+        if ((engine->flags & (FLAGS_ENGINE_IS_ENDED | FLAGS_ENGINE_SEEKING)) == FLAGS_ENGINE_IS_ENDED)
+        {
+            engine->presentation.start_position.vt = VT_I8;
+            engine->presentation.start_position.hVal.QuadPart = 0;
+            media_engine_set_flag(engine, FLAGS_ENGINE_WAITING, FALSE);
+        }
+
         if (!(engine->flags & FLAGS_ENGINE_WAITING))
         {
             media_engine_set_flag(engine, FLAGS_ENGINE_PAUSED | FLAGS_ENGINE_IS_ENDED, FALSE);
