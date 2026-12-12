@@ -2,5 +2,11 @@ MODULE  = windows.media.playback.mediaplayer.dll
 IMPORTS = combase user32
 
 SOURCES = \
+	adaptive.c \
+	async.c \
+	async_private.idl \
 	classes.idl \
-	main.c
+	event_handlers.c \
+	item.c \
+	main.c \
+	source.c
