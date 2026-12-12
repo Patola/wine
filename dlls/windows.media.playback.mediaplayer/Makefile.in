@@ -1,6 +1,5 @@
 MODULE  = windows.media.playback.mediaplayer.dll
-IMPORTS = combase user32 bcrypt mfplat mfuuid uuid
-DELAYIMPORTS = mfreadwrite
+IMPORTS = combase oleaut32 user32 bcrypt mfplat mfuuid uuid
 
 SOURCES = \
 	adaptive.c \

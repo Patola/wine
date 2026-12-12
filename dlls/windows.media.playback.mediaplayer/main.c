@@ -18,9 +18,23 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include <math.h>
+
+/* The Media Foundation GUIDs come from mfuuid. */
+#include <stdarg.h>
+#define COBJMACROS
+#include "windef.h"
+#include "winbase.h"
+#include "mfapi.h"
+#include "mferror.h"
+#include "mfidl.h"
+#include "mfmediaengine.h"
+#include "oleauto.h"
+
 #include "initguid.h"
 #include "private.h"
 #include "robuffer.h"
+#include "d3d11.h"
 
 #include "wine/debug.h"
 
@@ -122,6 +136,28 @@ struct media_player
 
     boolean command_manager_enabled;
     struct list command_handlers[COMMAND_EVENT_COUNT];
+
+    /* Playback goes through the Media Foundation media engine, in frame server mode. */
+    IMFMediaEngineEx *engine;
+    struct engine_notify *notify;
+    IMFDXGIDeviceManager *device_manager;   /* the shared one, when the application gave it a device */
+    BOOL mf_started;
+    LONG generation;                        /* of the source, to drop stale opens */
+    BOOL opened;
+    BOOL play_requested;
+    struct presentation_info info;
+    HANDLE frame_stop;
+    LONG frame_copy_warned;
+};
+
+/* The media engine's IMFMediaEngineNotify. It holds no reference to its player, which detaches
+ * it before the engine goes away, so that late events are dropped. */
+struct engine_notify
+{
+    IMFMediaEngineNotify IMFMediaEngineNotify_iface;
+    LONG ref;
+    SRWLOCK lock;
+    struct media_player *player;
 };
 
 static inline struct media_player *impl_from_IMediaPlayer( IMediaPlayer *iface )
@@ -153,6 +189,574 @@ static void media_player_set_state( struct media_player *impl, MediaPlaybackStat
     TRACE( "player %p, state %d.\n", impl, state );
     media_player_notify_session( impl, SESSION_PLAYBACK_STATE_CHANGED );
     media_player_notify( impl, PLAYER_CURRENT_STATE_CHANGED, NULL );
+}
+
+/*
+ * MediaPlayerFailedEventArgs
+ */
+
+struct failed_args
+{
+    IMediaPlayerFailedEventArgs IMediaPlayerFailedEventArgs_iface;
+    LONG ref;
+    MediaPlayerError error;
+    HRESULT extended_error;
+};
+
+static inline struct failed_args *impl_from_IMediaPlayerFailedEventArgs( IMediaPlayerFailedEventArgs *iface )
+{
+    return CONTAINING_RECORD( iface, struct failed_args, IMediaPlayerFailedEventArgs_iface );
+}
+
+static HRESULT WINAPI failed_args_QueryInterface( IMediaPlayerFailedEventArgs *iface, REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
+        IsEqualGUID( iid, &IID_IMediaPlayerFailedEventArgs ))
+    {
+        *out = iface;
+        IMediaPlayerFailedEventArgs_AddRef( iface );
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI failed_args_AddRef( IMediaPlayerFailedEventArgs *iface )
+{
+    return InterlockedIncrement( &impl_from_IMediaPlayerFailedEventArgs( iface )->ref );
+}
+
+static ULONG WINAPI failed_args_Release( IMediaPlayerFailedEventArgs *iface )
+{
+    struct failed_args *impl = impl_from_IMediaPlayerFailedEventArgs( iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+    if (!ref) free( impl );
+    return ref;
+}
+
+static HRESULT WINAPI failed_args_GetIids( IMediaPlayerFailedEventArgs *iface, ULONG *iid_count, IID **iids ) { return E_NOTIMPL; }
+
+static HRESULT WINAPI failed_args_GetRuntimeClassName( IMediaPlayerFailedEventArgs *iface, HSTRING *class_name )
+{
+    static const WCHAR *name = RuntimeClass_Windows_Media_Playback_MediaPlayerFailedEventArgs;
+    return WindowsCreateString( name, wcslen( name ), class_name );
+}
+
+static HRESULT WINAPI failed_args_GetTrustLevel( IMediaPlayerFailedEventArgs *iface, TrustLevel *trust_level ) { return E_NOTIMPL; }
+
+static HRESULT WINAPI failed_args_get_Error( IMediaPlayerFailedEventArgs *iface, MediaPlayerError *value )
+{
+    *value = impl_from_IMediaPlayerFailedEventArgs( iface )->error;
+    return S_OK;
+}
+
+static HRESULT WINAPI failed_args_get_ExtendedErrorCode( IMediaPlayerFailedEventArgs *iface, HRESULT *value )
+{
+    *value = impl_from_IMediaPlayerFailedEventArgs( iface )->extended_error;
+    return S_OK;
+}
+
+static HRESULT WINAPI failed_args_get_ErrorMessage( IMediaPlayerFailedEventArgs *iface, HSTRING *value )
+{
+    WCHAR buffer[256];
+    DWORD len = FormatMessageW( FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL,
+                                impl_from_IMediaPlayerFailedEventArgs( iface )->extended_error, 0, buffer, ARRAY_SIZE(buffer), NULL );
+    return WindowsCreateString( buffer, len, value );
+}
+
+static const struct IMediaPlayerFailedEventArgsVtbl failed_args_vtbl =
+{
+    /* IUnknown methods */
+    failed_args_QueryInterface,
+    failed_args_AddRef,
+    failed_args_Release,
+    /* IInspectable methods */
+    failed_args_GetIids,
+    failed_args_GetRuntimeClassName,
+    failed_args_GetTrustLevel,
+    /* IMediaPlayerFailedEventArgs methods */
+    failed_args_get_Error,
+    failed_args_get_ExtendedErrorCode,
+    failed_args_get_ErrorMessage,
+};
+
+static void media_player_failed( struct media_player *impl, MediaPlayerError error, HRESULT hr )
+{
+    struct failed_args *args;
+
+    WARN( "player %p failed, error %d, hr %#lx.\n", impl, error, hr );
+
+    media_player_set_state( impl, MediaPlaybackState_None );
+    if (!(args = calloc( 1, sizeof(*args) ))) return;
+    args->IMediaPlayerFailedEventArgs_iface.lpVtbl = &failed_args_vtbl;
+    args->ref = 1;
+    args->error = error;
+    args->extended_error = hr;
+    media_player_notify( impl, PLAYER_MEDIA_FAILED, (IInspectable *)&args->IMediaPlayerFailedEventArgs_iface );
+    IMediaPlayerFailedEventArgs_Release( &args->IMediaPlayerFailedEventArgs_iface );
+}
+
+/*
+ * The media engine
+ */
+
+static IMFMediaEngineEx *media_player_get_engine( struct media_player *impl )
+{
+    IMFMediaEngineEx *engine;
+    EnterCriticalSection( &impl->cs );
+    if ((engine = impl->engine)) IMFMediaEngineEx_AddRef( engine );
+    LeaveCriticalSection( &impl->cs );
+    return engine;
+}
+
+static void CALLBACK engine_shutdown_cb( TP_CALLBACK_INSTANCE *instance, void *context )
+{
+    IMFMediaEngineEx *engine = context;
+    IMFMediaEngineEx_Shutdown( engine );
+    IMFMediaEngineEx_Release( engine );
+}
+
+/* Take the engine away from the player and shut it down on another thread: this can be called
+ * from the engine's own event callbacks. */
+static void media_player_detach_engine( struct media_player *impl )
+{
+    struct engine_notify *notify;
+    IMFMediaEngineEx *engine;
+
+    EnterCriticalSection( &impl->cs );
+    engine = impl->engine;
+    notify = impl->notify;
+    impl->engine = NULL;
+    impl->notify = NULL;
+    impl->opened = FALSE;
+    LeaveCriticalSection( &impl->cs );
+
+    if (notify)
+    {
+        AcquireSRWLockExclusive( &notify->lock );
+        notify->player = NULL;
+        ReleaseSRWLockExclusive( &notify->lock );
+        IMFMediaEngineNotify_Release( &notify->IMFMediaEngineNotify_iface );
+    }
+    if (engine && !TrySubmitThreadpoolCallback( engine_shutdown_cb, engine, NULL ))
+        engine_shutdown_cb( NULL, engine );
+}
+
+static DWORD CALLBACK frame_thread_proc( void *context )
+{
+    struct media_player *impl = context;
+    LONGLONG pts, last_pts = MINLONGLONG;
+    unsigned int repeats = 0;
+    HANDLE stop;
+
+    EnterCriticalSection( &impl->cs );
+    stop = impl->frame_stop;
+    LeaveCriticalSection( &impl->cs );
+
+    SetThreadDescription( GetCurrentThread(), L"wine_mediaplayer_frames" );
+    while (WaitForSingleObject( stop, 1 ) == WAIT_TIMEOUT)
+    {
+        IMFMediaEngineEx *engine;
+        BOOL send;
+
+        if (!(engine = media_player_get_engine( impl ))) continue;
+        EnterCriticalSection( &impl->cs );
+        send = impl->opened && impl->frame_server;
+        LeaveCriticalSection( &impl->cs );
+        /* The engine can report the same frame again (S_OK, same time): one event per new frame. */
+        if (send && IMFMediaEngineEx_OnVideoStreamTick( engine, &pts ) == S_OK)
+        {
+            if (pts == last_pts) repeats++;
+            else
+            {
+                TRACE( "New frame at %I64d, the previous one was reported %u more times.\n", pts, repeats );
+                last_pts = pts;
+                repeats = 0;
+                media_player_notify( impl, PLAYER_VIDEO_FRAME_AVAILABLE, NULL );
+            }
+        }
+        IMFMediaEngineEx_Release( engine );
+    }
+
+    CloseHandle( stop );
+    IMediaPlayer_Release( &impl->IMediaPlayer_iface );
+    return 0;
+}
+
+/* VideoFrameAvailable comes from a thread that watches for new frames, as on Windows. */
+static void media_player_start_frames( struct media_player *impl )
+{
+    HANDLE thread;
+
+    EnterCriticalSection( &impl->cs );
+    if (impl->frame_stop)
+    {
+        LeaveCriticalSection( &impl->cs );
+        return;
+    }
+    impl->frame_stop = CreateEventW( NULL, TRUE, FALSE, NULL );
+    LeaveCriticalSection( &impl->cs );
+
+    IMediaPlayer_AddRef( &impl->IMediaPlayer_iface );
+    if (!(thread = CreateThread( NULL, 0, frame_thread_proc, impl, 0, NULL )))
+    {
+        ERR( "Failed to create the frame thread.\n" );
+        IMediaPlayer_Release( &impl->IMediaPlayer_iface );
+        return;
+    }
+    CloseHandle( thread );
+}
+
+static void media_player_stop_frames( struct media_player *impl )
+{
+    HANDLE stop;
+
+    EnterCriticalSection( &impl->cs );
+    stop = impl->frame_stop;
+    impl->frame_stop = NULL;
+    LeaveCriticalSection( &impl->cs );
+    if (stop) SetEvent( stop );   /* the thread closes it */
+}
+
+static void media_player_update_metadata( struct media_player *impl, IMFMediaEngineEx *engine )
+{
+    DWORD width = 0, height = 0;
+    double duration;
+
+    IMFMediaEngineEx_GetNativeVideoSize( engine, &width, &height );
+    duration = IMFMediaEngineEx_GetDuration( engine );
+
+    EnterCriticalSection( &impl->cs );
+    if (width && height)
+    {
+        impl->video_width = width;
+        impl->video_height = height;
+    }
+    if (isfinite( duration ) && duration > 0) impl->duration.Duration = duration * 10000000.0;
+    LeaveCriticalSection( &impl->cs );
+}
+
+static void media_player_on_engine_event( struct media_player *impl, IMFMediaEngineEx *engine, DWORD event, DWORD_PTR param1, DWORD param2 )
+{
+    IMediaPlaybackItem *item = NULL;
+    IMediaPlaybackSource *source;
+    BOOL first_open, play;
+
+    TRACE( "player %p, event %lu, param1 %#Ix, param2 %#lx.\n", impl, event, param1, param2 );
+
+    switch (event)
+    {
+    case MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA:
+        media_player_update_metadata( impl, engine );
+        EnterCriticalSection( &impl->cs );
+        if ((source = impl->source)) IMediaPlaybackSource_QueryInterface( source, &IID_IMediaPlaybackItem, (void **)&item );
+        LeaveCriticalSection( &impl->cs );
+        if (item)
+        {
+            media_playback_item_set_tracks( item, &impl->info );
+            IMediaPlaybackItem_Release( item );
+        }
+        media_player_notify_session( impl, SESSION_NATURAL_VIDEO_SIZE_CHANGED );
+        media_player_notify_session( impl, SESSION_NATURAL_DURATION_CHANGED );
+        break;
+
+    case MF_MEDIA_ENGINE_EVENT_CANPLAY:
+        EnterCriticalSection( &impl->cs );
+        first_open = !impl->opened;
+        impl->opened = TRUE;
+        play = impl->play_requested || impl->auto_play;
+        LeaveCriticalSection( &impl->cs );
+        if (!first_open) break;
+        media_player_update_metadata( impl, engine );
+        media_player_set_state( impl, MediaPlaybackState_Paused );
+        media_player_notify( impl, PLAYER_MEDIA_OPENED, NULL );
+        media_player_start_frames( impl );
+        if (play) IMFMediaEngineEx_Play( engine );
+        break;
+
+    case MF_MEDIA_ENGINE_EVENT_PLAYING:
+        media_player_set_state( impl, MediaPlaybackState_Playing );
+        break;
+
+    case MF_MEDIA_ENGINE_EVENT_PAUSE:
+        if (impl->opened) media_player_set_state( impl, MediaPlaybackState_Paused );
+        break;
+
+    case MF_MEDIA_ENGINE_EVENT_WAITING:
+        if (impl->opened) media_player_set_state( impl, MediaPlaybackState_Buffering );
+        break;
+
+    case MF_MEDIA_ENGINE_EVENT_SEEKED:
+        media_player_notify_session( impl, SESSION_SEEK_COMPLETED );
+        media_player_notify( impl, PLAYER_SEEK_COMPLETED, NULL );
+        break;
+
+    case MF_MEDIA_ENGINE_EVENT_ENDED:
+        media_player_set_state( impl, MediaPlaybackState_Paused );
+        media_player_notify( impl, PLAYER_MEDIA_ENDED, NULL );
+        break;
+
+    case MF_MEDIA_ENGINE_EVENT_DURATIONCHANGE:
+        media_player_update_metadata( impl, engine );
+        media_player_notify_session( impl, SESSION_NATURAL_DURATION_CHANGED );
+        break;
+
+    case MF_MEDIA_ENGINE_EVENT_FORMATCHANGE:
+        media_player_update_metadata( impl, engine );
+        media_player_notify_session( impl, SESSION_NATURAL_VIDEO_SIZE_CHANGED );
+        break;
+
+    case MF_MEDIA_ENGINE_EVENT_RATECHANGE:
+        media_player_notify_session( impl, SESSION_PLAYBACK_RATE_CHANGED );
+        break;
+
+    case MF_MEDIA_ENGINE_EVENT_ERROR:
+    {
+        static const MediaPlayerError errors[] =
+        {
+            [MF_MEDIA_ENGINE_ERR_ABORTED] = MediaPlayerError_Aborted,
+            [MF_MEDIA_ENGINE_ERR_NETWORK] = MediaPlayerError_NetworkError,
+            [MF_MEDIA_ENGINE_ERR_DECODE] = MediaPlayerError_DecodingError,
+            [MF_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED] = MediaPlayerError_SourceNotSupported,
+            [MF_MEDIA_ENGINE_ERR_ENCRYPTED] = MediaPlayerError_SourceNotSupported,
+        };
+        media_player_failed( impl, param1 < ARRAY_SIZE(errors) ? errors[param1] : MediaPlayerError_Unknown, param2 );
+        break;
+    }
+    }
+}
+
+static inline struct engine_notify *impl_from_IMFMediaEngineNotify( IMFMediaEngineNotify *iface )
+{
+    return CONTAINING_RECORD( iface, struct engine_notify, IMFMediaEngineNotify_iface );
+}
+
+static HRESULT WINAPI engine_notify_QueryInterface( IMFMediaEngineNotify *iface, REFIID riid, void **out )
+{
+    if (IsEqualIID( riid, &IID_IMFMediaEngineNotify ) || IsEqualIID( riid, &IID_IUnknown ))
+    {
+        *out = iface;
+        IMFMediaEngineNotify_AddRef( iface );
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI engine_notify_AddRef( IMFMediaEngineNotify *iface )
+{
+    return InterlockedIncrement( &impl_from_IMFMediaEngineNotify( iface )->ref );
+}
+
+static ULONG WINAPI engine_notify_Release( IMFMediaEngineNotify *iface )
+{
+    struct engine_notify *notify = impl_from_IMFMediaEngineNotify( iface );
+    ULONG ref = InterlockedDecrement( &notify->ref );
+    if (!ref) free( notify );
+    return ref;
+}
+
+static HRESULT WINAPI engine_notify_EventNotify( IMFMediaEngineNotify *iface, DWORD event, DWORD_PTR param1, DWORD param2 )
+{
+    struct engine_notify *notify = impl_from_IMFMediaEngineNotify( iface );
+    IMFMediaEngineEx *engine = NULL;
+    struct media_player *impl;
+
+    AcquireSRWLockShared( &notify->lock );
+    if ((impl = notify->player)) IMediaPlayer_AddRef( &impl->IMediaPlayer_iface );
+    ReleaseSRWLockShared( &notify->lock );
+    if (!impl) return S_OK;
+
+    EnterCriticalSection( &impl->cs );
+    if (impl->notify == notify && (engine = impl->engine)) IMFMediaEngineEx_AddRef( engine );
+    LeaveCriticalSection( &impl->cs );
+
+    if (engine)
+    {
+        media_player_on_engine_event( impl, engine, event, param1, param2 );
+        IMFMediaEngineEx_Release( engine );
+    }
+    IMediaPlayer_Release( &impl->IMediaPlayer_iface );
+    return S_OK;
+}
+
+static const IMFMediaEngineNotifyVtbl engine_notify_vtbl =
+{
+    engine_notify_QueryInterface,
+    engine_notify_AddRef,
+    engine_notify_Release,
+    engine_notify_EventNotify,
+};
+
+/* The shared DXGI device manager, if the application gave it a device (AVPro Video gives it the
+ * game's): frames are then converted and copied on the GPU, on the application's device.
+ *
+ * Each MFLockDXGIDeviceManager call holds one reference, which MFUnlockDXGIDeviceManager drops: the
+ * pointer it returns is not released on its own, or every player would take a reference away from
+ * the other holders, the application included. */
+static IMFDXGIDeviceManager *get_shared_device_manager(void)
+{
+    IMFDXGIDeviceManager *manager;
+    HANDLE handle;
+    HRESULT hr;
+
+    if (FAILED(MFLockDXGIDeviceManager( NULL, &manager ))) return NULL;
+    if (SUCCEEDED(hr = IMFDXGIDeviceManager_OpenDeviceHandle( manager, &handle )))
+        IMFDXGIDeviceManager_CloseDeviceHandle( manager, handle );
+    if (FAILED(hr))
+    {
+        TRACE( "The shared DXGI device manager has no device, hr %#lx.\n", hr );
+        MFUnlockDXGIDeviceManager();
+        return NULL;
+    }
+    return manager;
+}
+
+static HRESULT media_player_create_engine( struct media_player *impl, IMFMediaEngineEx **out, struct engine_notify **out_notify )
+{
+    IMFMediaEngineClassFactory *factory = NULL;
+    IMFAttributes *attributes = NULL;
+    struct engine_notify *notify;
+    IMFMediaEngine *engine = NULL;
+    HRESULT hr;
+
+    *out = NULL;
+    *out_notify = NULL;
+
+    EnterCriticalSection( &impl->cs );
+    if (!impl->mf_started && SUCCEEDED(MFStartup( MF_VERSION, MFSTARTUP_FULL ))) impl->mf_started = TRUE;
+    if (!impl->device_manager) impl->device_manager = get_shared_device_manager();
+    LeaveCriticalSection( &impl->cs );
+
+    if (!(notify = calloc( 1, sizeof(*notify) ))) return E_OUTOFMEMORY;
+    notify->IMFMediaEngineNotify_iface.lpVtbl = &engine_notify_vtbl;
+    notify->ref = 1;
+    InitializeSRWLock( &notify->lock );
+    notify->player = impl;
+
+    if (FAILED(hr = CoCreateInstance( &CLSID_MFMediaEngineClassFactory, NULL, CLSCTX_INPROC_SERVER,
+                                      &IID_IMFMediaEngineClassFactory, (void **)&factory )))
+        goto done;
+    if (FAILED(hr = MFCreateAttributes( &attributes, 3 ))) goto done;
+    IMFAttributes_SetUnknown( attributes, &MF_MEDIA_ENGINE_CALLBACK, (IUnknown *)&notify->IMFMediaEngineNotify_iface );
+    IMFAttributes_SetUINT32( attributes, &MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM );
+    if (impl->device_manager) IMFAttributes_SetUnknown( attributes, &MF_MEDIA_ENGINE_DXGI_MANAGER, (IUnknown *)impl->device_manager );
+    else FIXME( "No D3D device to play video on: frames can only go to WIC bitmaps.\n" );
+
+    if (FAILED(hr = IMFMediaEngineClassFactory_CreateInstance( factory, impl->real_time ? MF_MEDIA_ENGINE_REAL_TIME_MODE : 0,
+                                                               attributes, &engine )))
+        goto done;
+    if (FAILED(hr = IMFMediaEngine_QueryInterface( engine, &IID_IMFMediaEngineEx, (void **)out ))) goto done;
+
+    IMFMediaEngineEx_SetAutoPlay( *out, FALSE );
+    IMFMediaEngineEx_SetLoop( *out, impl->looping );
+    IMFMediaEngineEx_SetVolume( *out, impl->volume );
+    IMFMediaEngineEx_SetMuted( *out, impl->muted );
+    IMFMediaEngineEx_SetDefaultPlaybackRate( *out, impl->rate );
+    IMFMediaEngineEx_SetPlaybackRate( *out, impl->rate );
+
+    *out_notify = notify;
+    notify = NULL;
+    TRACE( "Created media engine %p, device manager %p.\n", *out, impl->device_manager );
+
+done:
+    if (FAILED(hr)) ERR( "Failed to create a media engine, hr %#lx.\n", hr );
+    if (engine) IMFMediaEngine_Release( engine );
+    if (attributes) IMFAttributes_Release( attributes );
+    if (factory) IMFMediaEngineClassFactory_Release( factory );
+    if (notify)
+    {
+        notify->player = NULL;
+        IMFMediaEngineNotify_Release( &notify->IMFMediaEngineNotify_iface );
+    }
+    return hr;
+}
+
+struct open_params
+{
+    struct media_player *player;
+    IMediaPlaybackSource *source;
+    LONG generation;
+};
+
+static IAdaptiveMediaSource *get_adaptive_media_source( IMediaPlaybackSource *source );
+
+static void CALLBACK media_player_open_cb( TP_CALLBACK_INSTANCE *instance, void *context )
+{
+    struct open_params *params = context;
+    struct media_player *impl = params->player;
+    struct engine_notify *notify = NULL;
+    IMFMediaEngineEx *engine = NULL;
+    struct presentation_info info;
+    IAdaptiveMediaSource *adaptive;
+    IMFByteStream *stream = NULL;
+    BOOL stale = FALSE;
+    HRESULT hr, init;
+    BSTR url;
+
+    init = CoInitializeEx( NULL, COINIT_MULTITHREADED );
+
+    if (!(adaptive = get_adaptive_media_source( params->source )))
+    {
+        FIXME( "Only adaptive streaming sources are supported.\n" );
+        media_player_failed( impl, MediaPlayerError_SourceNotSupported, MF_E_UNSUPPORTED_SCHEME );
+        goto done;
+    }
+    hr = adaptive_media_source_create_stream( adaptive, &stream, &info );
+    IAdaptiveMediaSource_Release( adaptive );
+    if (FAILED(hr))
+    {
+        media_player_failed( impl, MediaPlayerError_SourceNotSupported, hr );
+        goto done;
+    }
+    if (FAILED(hr = media_player_create_engine( impl, &engine, &notify )))
+    {
+        media_player_failed( impl, MediaPlayerError_Unknown, hr );
+        goto done;
+    }
+
+    EnterCriticalSection( &impl->cs );
+    if (params->generation != impl->generation) stale = TRUE;
+    else
+    {
+        impl->engine = engine;
+        IMFMediaEngineEx_AddRef( engine );
+        impl->notify = notify;
+        notify = NULL;
+        impl->info = info;
+        impl->video_width = info.width;
+        impl->video_height = info.height;
+        impl->duration = info.duration;
+    }
+    LeaveCriticalSection( &impl->cs );
+
+    if (stale)
+    {
+        TRACE( "The source changed while opening.\n" );
+        goto done;
+    }
+
+    url = SysAllocString( L"adaptive.mp4" );
+    hr = IMFMediaEngineEx_SetSourceFromByteStream( engine, stream, url );
+    SysFreeString( url );
+    if (FAILED(hr)) media_player_failed( impl, MediaPlayerError_SourceNotSupported, hr );
+
+done:
+    if (notify)
+    {
+        notify->player = NULL;
+        IMFMediaEngineNotify_Release( &notify->IMFMediaEngineNotify_iface );
+    }
+    if (engine)
+    {
+        if (stale) IMFMediaEngineEx_Shutdown( engine );
+        IMFMediaEngineEx_Release( engine );
+    }
+    if (stream) IMFByteStream_Release( stream );
+    IMediaPlaybackSource_Release( params->source );
+    IMediaPlayer_Release( &impl->IMediaPlayer_iface );
+    free( params );
+    if (SUCCEEDED(init)) CoUninitialize();
 }
 
 static HRESULT WINAPI media_player_QueryInterface( IMediaPlayer *iface, REFIID iid, void **out )
@@ -207,6 +811,8 @@ static ULONG WINAPI media_player_Release( IMediaPlayer *iface )
         for (i = 0; i < PLAYER_EVENT_COUNT; i++) typed_event_handlers_clear( &impl->player_handlers[i] );
         for (i = 0; i < SESSION_EVENT_COUNT; i++) typed_event_handlers_clear( &impl->session_handlers[i] );
         for (i = 0; i < COMMAND_EVENT_COUNT; i++) typed_event_handlers_clear( &impl->command_handlers[i] );
+        media_player_detach_engine( impl );
+        if (impl->device_manager) MFUnlockDXGIDeviceManager();
         if (impl->source) IMediaPlaybackSource_Release( impl->source );
         ISystemMediaTransportControls_Release( impl->controls );
         DestroyWindow( impl->window );
@@ -253,7 +859,27 @@ static HRESULT WINAPI media_player_GetTrustLevel( IMediaPlayer *iface, TrustLeve
     }
 
 DEFINE_PLAYER_PROPERTY( media_player, IMediaPlayer, AutoPlay, boolean, auto_play, "%d" )
-DEFINE_PLAYER_PROPERTY( media_player, IMediaPlayer, IsLoopingEnabled, boolean, looping, "%d" )
+static HRESULT WINAPI media_player_get_IsLoopingEnabled( IMediaPlayer *iface, boolean *value )
+{
+    struct media_player *impl = impl_from_IMediaPlayer( iface );
+    TRACE( "iface %p, value %p.\n", iface, value );
+    *value = impl->looping;
+    return S_OK;
+}
+
+static HRESULT WINAPI media_player_put_IsLoopingEnabled( IMediaPlayer *iface, boolean value )
+{
+    struct media_player *impl = impl_from_IMediaPlayer( iface );
+    IMFMediaEngineEx *engine;
+    TRACE( "iface %p, value %d.\n", iface, value );
+    impl->looping = !!value;
+    if ((engine = media_player_get_engine( impl )))
+    {
+        IMFMediaEngineEx_SetLoop( engine, impl->looping );
+        IMFMediaEngineEx_Release( engine );
+    }
+    return S_OK;
+}
 
 static HRESULT WINAPI media_player_get_NaturalDuration( IMediaPlayer *iface, TimeSpan *value )
 {
@@ -266,7 +892,14 @@ static HRESULT WINAPI media_player_get_NaturalDuration( IMediaPlayer *iface, Tim
 static HRESULT WINAPI media_player_get_Position( IMediaPlayer *iface, TimeSpan *value )
 {
     struct media_player *impl = impl_from_IMediaPlayer( iface );
+    IMFMediaEngineEx *engine;
     TRACE( "iface %p, value %p.\n", iface, value );
+    if ((engine = media_player_get_engine( impl )))
+    {
+        double time = IMFMediaEngineEx_GetCurrentTime( engine );
+        if (isfinite( time ) && time >= 0) impl->position.Duration = time * 10000000.0;
+        IMFMediaEngineEx_Release( engine );
+    }
     *value = impl->position;
     return S_OK;
 }
@@ -274,15 +907,24 @@ static HRESULT WINAPI media_player_get_Position( IMediaPlayer *iface, TimeSpan *
 static HRESULT WINAPI media_player_put_Position( IMediaPlayer *iface, TimeSpan value )
 {
     struct media_player *impl = impl_from_IMediaPlayer( iface );
-    FIXME( "iface %p, value %I64d semi-stub!\n", iface, value.Duration );
+    IMFMediaEngineEx *engine;
+    HRESULT hr = S_OK;
+    TRACE( "iface %p, value %I64d.\n", iface, value.Duration );
     impl->position = value;
+    if ((engine = media_player_get_engine( impl )))
+    {
+        if (FAILED(hr = IMFMediaEngineEx_SetCurrentTime( engine, value.Duration / 1e7 )))
+            WARN( "Failed to seek, hr %#lx.\n", hr );
+        IMFMediaEngineEx_Release( engine );
+    }
     return S_OK;
 }
 
 static HRESULT WINAPI media_player_get_BufferingProgress( IMediaPlayer *iface, DOUBLE *value )
 {
+    struct media_player *impl = impl_from_IMediaPlayer( iface );
     TRACE( "iface %p, value %p.\n", iface, value );
-    *value = 0.0;
+    *value = impl->opened ? 1.0 : 0.0;
     return S_OK;
 }
 
@@ -304,8 +946,9 @@ static HRESULT WINAPI media_player_get_CurrentState( IMediaPlayer *iface, MediaP
 
 static HRESULT WINAPI media_player_get_CanSeek( IMediaPlayer *iface, boolean *value )
 {
+    struct media_player *impl = impl_from_IMediaPlayer( iface );
     TRACE( "iface %p, value %p.\n", iface, value );
-    *value = FALSE;
+    *value = impl->opened && impl->duration.Duration > 0;
     return S_OK;
 }
 
@@ -334,9 +977,15 @@ static HRESULT WINAPI media_player_get_IsMuted( IMediaPlayer *iface, boolean *va
 static HRESULT WINAPI media_player_put_IsMuted( IMediaPlayer *iface, boolean value )
 {
     struct media_player *impl = impl_from_IMediaPlayer( iface );
+    IMFMediaEngineEx *engine;
     TRACE( "iface %p, value %d.\n", iface, value );
     if (impl->muted == !!value) return S_OK;
     impl->muted = !!value;
+    if ((engine = media_player_get_engine( impl )))
+    {
+        IMFMediaEngineEx_SetMuted( engine, impl->muted );
+        IMFMediaEngineEx_Release( engine );
+    }
     media_player_notify( impl, PLAYER_IS_MUTED_CHANGED, NULL );
     return S_OK;
 }
@@ -352,8 +1001,14 @@ static HRESULT WINAPI media_player_get_PlaybackRate( IMediaPlayer *iface, DOUBLE
 static HRESULT WINAPI media_player_put_PlaybackRate( IMediaPlayer *iface, DOUBLE value )
 {
     struct media_player *impl = impl_from_IMediaPlayer( iface );
-    FIXME( "iface %p, value %f semi-stub!\n", iface, value );
+    IMFMediaEngineEx *engine;
+    TRACE( "iface %p, value %f.\n", iface, value );
     impl->rate = value;
+    if ((engine = media_player_get_engine( impl )))
+    {
+        IMFMediaEngineEx_SetPlaybackRate( engine, value );
+        IMFMediaEngineEx_Release( engine );
+    }
     return S_OK;
 }
 
@@ -368,9 +1023,15 @@ static HRESULT WINAPI media_player_get_Volume( IMediaPlayer *iface, DOUBLE *valu
 static HRESULT WINAPI media_player_put_Volume( IMediaPlayer *iface, DOUBLE value )
 {
     struct media_player *impl = impl_from_IMediaPlayer( iface );
+    IMFMediaEngineEx *engine;
     TRACE( "iface %p, value %f.\n", iface, value );
     if (impl->volume == value) return S_OK;
     impl->volume = value;
+    if ((engine = media_player_get_engine( impl )))
+    {
+        IMFMediaEngineEx_SetVolume( engine, value );
+        IMFMediaEngineEx_Release( engine );
+    }
     media_player_notify( impl, PLAYER_VOLUME_CHANGED, NULL );
     return S_OK;
 }
@@ -411,14 +1072,38 @@ DEFINE_PLAYER_EVENT( media_player, IMediaPlayer, BufferingEnded, ITypedEventHand
 static HRESULT WINAPI media_player_Play( IMediaPlayer *iface )
 {
     struct media_player *impl = impl_from_IMediaPlayer( iface );
-    FIXME( "iface %p semi-stub!\n", iface );
-    impl->auto_play = TRUE;
+    IMFMediaEngineEx *engine;
+    BOOL opened;
+
+    TRACE( "iface %p.\n", iface );
+
+    EnterCriticalSection( &impl->cs );
+    impl->play_requested = TRUE;
+    opened = impl->opened;
+    LeaveCriticalSection( &impl->cs );
+    if (opened && (engine = media_player_get_engine( impl )))
+    {
+        IMFMediaEngineEx_Play( engine );
+        IMFMediaEngineEx_Release( engine );
+    }
     return S_OK;
 }
 
 static HRESULT WINAPI media_player_Pause( IMediaPlayer *iface )
 {
-    FIXME( "iface %p semi-stub!\n", iface );
+    struct media_player *impl = impl_from_IMediaPlayer( iface );
+    IMFMediaEngineEx *engine;
+
+    TRACE( "iface %p.\n", iface );
+
+    EnterCriticalSection( &impl->cs );
+    impl->play_requested = FALSE;
+    LeaveCriticalSection( &impl->cs );
+    if ((engine = media_player_get_engine( impl )))
+    {
+        IMFMediaEngineEx_Pause( engine );
+        IMFMediaEngineEx_Release( engine );
+    }
     return S_OK;
 }
 
@@ -658,23 +1343,98 @@ static HRESULT WINAPI media_player5_put_IsVideoFrameServerEnabled( IMediaPlayer5
     return S_OK;
 }
 
+/* IDirect3DDxgiInterfaceAccess (windows.graphics.directx.direct3d11.interop.h) */
+typedef struct IDirect3DDxgiInterfaceAccess IDirect3DDxgiInterfaceAccess;
+typedef struct
+{
+    HRESULT (WINAPI *QueryInterface)( IDirect3DDxgiInterfaceAccess *iface, REFIID riid, void **out );
+    ULONG (WINAPI *AddRef)( IDirect3DDxgiInterfaceAccess *iface );
+    ULONG (WINAPI *Release)( IDirect3DDxgiInterfaceAccess *iface );
+    HRESULT (WINAPI *GetInterface)( IDirect3DDxgiInterfaceAccess *iface, REFIID riid, void **out );
+} IDirect3DDxgiInterfaceAccessVtbl;
+struct IDirect3DDxgiInterfaceAccess { const IDirect3DDxgiInterfaceAccessVtbl *lpVtbl; };
+static const GUID IID_IDirect3DDxgiInterfaceAccess = {0xa9b3d012, 0x3df2, 0x4ee3, {0xb8, 0xd1, 0x86, 0x95, 0xf4, 0x57, 0xd3, 0xc1}};
+
+/* Copy the current frame, or part of it, into a surface; the application's frame loop must not
+ * see failures for frames that are not there yet. */
+static HRESULT media_player_copy_frame( struct media_player *impl, IDirect3DSurface *surface, const MFVideoNormalizedRect *src,
+                                        const Rect *target )
+{
+    MFARGB border = {.rgbBlue = 0, .rgbGreen = 0, .rgbRed = 0, .rgbAlpha = 0xff};
+    IDirect3DDxgiInterfaceAccess *access;
+    ID3D11Texture2D *texture = NULL;
+    D3D11_TEXTURE2D_DESC desc;
+    IMFMediaEngineEx *engine;
+    HRESULT hr;
+    RECT dst;
+
+    if (!surface) return E_POINTER;
+    if (!(engine = media_player_get_engine( impl ))) return S_OK;
+
+    if (SUCCEEDED(hr = IDirect3DSurface_QueryInterface( surface, &IID_IDirect3DDxgiInterfaceAccess, (void **)&access )))
+    {
+        hr = access->lpVtbl->GetInterface( access, &IID_ID3D11Texture2D, (void **)&texture );
+        access->lpVtbl->Release( access );
+    }
+    if (FAILED(hr))
+    {
+        if (!InterlockedExchange( &impl->frame_copy_warned, 1 ))
+            ERR( "Surface %p gives no D3D11 texture, hr %#lx.\n", surface, hr );
+        IMFMediaEngineEx_Release( engine );
+        return S_OK;
+    }
+
+    ID3D11Texture2D_GetDesc( texture, &desc );
+    if (target) SetRect( &dst, target->X, target->Y, target->X + target->Width, target->Y + target->Height );
+    else SetRect( &dst, 0, 0, desc.Width, desc.Height );
+
+    hr = IMFMediaEngineEx_TransferVideoFrame( engine, (IUnknown *)texture, src, &dst, &border );
+    if (FAILED(hr) && !InterlockedExchange( &impl->frame_copy_warned, 1 ))
+        WARN( "Failed to transfer a frame to a %ux%u texture of format %#x, hr %#lx.\n", desc.Width, desc.Height, desc.Format, hr );
+    TRACE( "Copied a frame to texture %p (%ux%u, format %#x), hr %#lx.\n", texture, desc.Width, desc.Height, desc.Format, hr );
+
+    ID3D11Texture2D_Release( texture );
+    IMFMediaEngineEx_Release( engine );
+    return S_OK;
+}
+
 static HRESULT WINAPI media_player5_CopyFrameToVideoSurface( IMediaPlayer5 *iface, IDirect3DSurface *destination )
 {
-    FIXME( "iface %p, destination %p stub!\n", iface, destination );
-    return S_OK;
+    struct media_player *impl = impl_from_IMediaPlayer5( iface );
+    TRACE( "iface %p, destination %p.\n", iface, destination );
+    return media_player_copy_frame( impl, destination, NULL, NULL );
 }
 
 static HRESULT WINAPI media_player5_CopyFrameToVideoSurfaceWithTargetRectangle( IMediaPlayer5 *iface, IDirect3DSurface *destination, Rect target_rectangle )
 {
-    FIXME( "iface %p, destination %p, target_rectangle (%f,%f)-(%fx%f) stub!\n", iface, destination, target_rectangle.X,
+    struct media_player *impl = impl_from_IMediaPlayer5( iface );
+    TRACE( "iface %p, destination %p, target_rectangle (%f,%f)-(%fx%f).\n", iface, destination, target_rectangle.X,
            target_rectangle.Y, target_rectangle.Width, target_rectangle.Height );
-    return S_OK;
+    return media_player_copy_frame( impl, destination, NULL, &target_rectangle );
 }
 
 static HRESULT WINAPI media_player5_CopyFrameToStereoscopicVideoSurfaces( IMediaPlayer5 *iface, IDirect3DSurface *left, IDirect3DSurface *right )
 {
-    FIXME( "iface %p, left %p, right %p stub!\n", iface, left, right );
-    return S_OK;
+    static const MFVideoNormalizedRect whole = {0.0f, 0.0f, 1.0f, 1.0f};
+    static const MFVideoNormalizedRect top = {0.0f, 0.0f, 1.0f, 0.5f}, bottom = {0.0f, 0.5f, 1.0f, 1.0f};
+    static const MFVideoNormalizedRect first = {0.0f, 0.0f, 0.5f, 1.0f}, second = {0.5f, 0.0f, 1.0f, 1.0f};
+    struct media_player *impl = impl_from_IMediaPlayer5( iface );
+    const MFVideoNormalizedRect *left_src = &whole, *right_src = &whole;
+
+    TRACE( "iface %p, left %p, right %p, packing mode %d.\n", iface, left, right, impl->stereo_packing_mode );
+
+    if (impl->stereo_packing_mode == StereoscopicVideoPackingMode_TopBottom)
+    {
+        left_src = &top;
+        right_src = &bottom;
+    }
+    else if (impl->stereo_packing_mode == StereoscopicVideoPackingMode_SideBySide)
+    {
+        left_src = &first;
+        right_src = &second;
+    }
+    media_player_copy_frame( impl, left, left_src, NULL );
+    return media_player_copy_frame( impl, right, right_src, NULL );
 }
 
 static const struct IMediaPlayer5Vtbl media_player5_vtbl =
@@ -734,18 +1494,23 @@ static IAdaptiveMediaSource *get_adaptive_media_source( IMediaPlaybackSource *so
 static HRESULT WINAPI media_player_source2_put_Source( IMediaPlayerSource2 *iface, IMediaPlaybackSource *value )
 {
     struct media_player *impl = impl_from_IMediaPlayerSource2( iface );
+    struct open_params *params;
     IMediaPlaybackSource *old;
-    IAdaptiveMediaSource *adaptive;
-    HRESULT hr = S_OK;
+    LONG generation;
 
     TRACE( "iface %p, value %p.\n", iface, value );
+
+    media_player_detach_engine( impl );
 
     if (value) IMediaPlaybackSource_AddRef( value );
     EnterCriticalSection( &impl->cs );
     old = impl->source;
     impl->source = value;
+    generation = ++impl->generation;
     impl->position.Duration = 0;
     impl->duration.Duration = 0;
+    impl->video_width = impl->video_height = 0;
+    impl->play_requested = FALSE;
     LeaveCriticalSection( &impl->cs );
     if (old) IMediaPlaybackSource_Release( old );
 
@@ -759,14 +1524,20 @@ static HRESULT WINAPI media_player_source2_put_Source( IMediaPlayerSource2 *ifac
 
     media_player_set_state( impl, MediaPlaybackState_Opening );
 
-    if ((adaptive = get_adaptive_media_source( value )))
+    if (!(params = calloc( 1, sizeof(*params) ))) return E_OUTOFMEMORY;
+    params->player = impl;
+    params->source = value;
+    params->generation = generation;
+    IMediaPlayer_AddRef( &impl->IMediaPlayer_iface );
+    IMediaPlaybackSource_AddRef( value );
+    if (!TrySubmitThreadpoolCallback( media_player_open_cb, params, NULL ))
     {
-        hr = adaptive_media_source_open( adaptive );
-        IAdaptiveMediaSource_Release( adaptive );
+        IMediaPlaybackSource_Release( value );
+        IMediaPlayer_Release( &impl->IMediaPlayer_iface );
+        free( params );
+        return HRESULT_FROM_WIN32( GetLastError() );
     }
-    else FIXME( "Only adaptive streaming sources are supported.\n" );
-
-    return hr;
+    return S_OK;
 }
 
 static const struct IMediaPlayerSource2Vtbl media_player_source2_vtbl =
@@ -793,9 +1564,12 @@ static HRESULT WINAPI media_player_closable_Close( IClosable *iface )
 
     TRACE( "iface %p.\n", iface );
 
+    media_player_stop_frames( impl );
+    media_player_detach_engine( impl );
     EnterCriticalSection( &impl->cs );
     old = impl->source;
     impl->source = NULL;
+    impl->generation++;
     LeaveCriticalSection( &impl->cs );
     if (old) IMediaPlaybackSource_Release( old );
     media_player_set_state( impl, MediaPlaybackState_None );
@@ -1109,16 +1883,14 @@ static HRESULT WINAPI session_put_PlaybackRate( IMediaPlaybackSession *iface, DO
 
 static HRESULT WINAPI session_get_BufferingProgress( IMediaPlaybackSession *iface, DOUBLE *value )
 {
-    TRACE( "iface %p, value %p.\n", iface, value );
-    *value = 0.0;
-    return S_OK;
+    struct media_player *impl = impl_from_IMediaPlaybackSession( iface );
+    return media_player_get_BufferingProgress( &impl->IMediaPlayer_iface, value );
 }
 
 static HRESULT WINAPI session_get_DownloadProgress( IMediaPlaybackSession *iface, DOUBLE *value )
 {
-    TRACE( "iface %p, value %p.\n", iface, value );
-    *value = 0.0;
-    return S_OK;
+    struct media_player *impl = impl_from_IMediaPlaybackSession( iface );
+    return media_player_get_BufferingProgress( &impl->IMediaPlayer_iface, value );
 }
 
 static HRESULT WINAPI session_get_NaturalVideoHeight( IMediaPlaybackSession *iface, UINT32 *value )
@@ -1228,10 +2000,18 @@ DEFINE_SESSION_EVENT( session2, IMediaPlaybackSession2, SeekableRangesChanged, S
 DEFINE_SESSION_EVENT( session2, IMediaPlaybackSession2, SupportedPlaybackRatesChanged, SESSION_SUPPORTED_PLAYBACK_RATES_CHANGED )
 DEFINE_PLAYER_PROPERTY( session2, IMediaPlaybackSession2, IsMirroring, boolean, mirroring, "%d" )
 
+/* Local presentations are buffered and seekable from start to end once open. */
+static HRESULT session_whole_range( struct media_player *impl, IVectorView_MediaTimeRange **value )
+{
+    MediaTimeRange range = {{0}, impl->duration};
+    if (!impl->opened || impl->duration.Duration <= 0) return time_range_vector_create( NULL, 0, value );
+    return time_range_vector_create( &range, 1, value );
+}
+
 static HRESULT WINAPI session2_GetBufferedRanges( IMediaPlaybackSession2 *iface, IVectorView_MediaTimeRange **value )
 {
     TRACE( "iface %p, value %p.\n", iface, value );
-    return time_range_vector_create( NULL, 0, value );
+    return session_whole_range( impl_from_IMediaPlaybackSession2( iface ), value );
 }
 
 static HRESULT WINAPI session2_GetPlayedRanges( IMediaPlaybackSession2 *iface, IVectorView_MediaTimeRange **value )
@@ -1243,7 +2023,7 @@ static HRESULT WINAPI session2_GetPlayedRanges( IMediaPlaybackSession2 *iface, I
 static HRESULT WINAPI session2_GetSeekableRanges( IMediaPlaybackSession2 *iface, IVectorView_MediaTimeRange **value )
 {
     TRACE( "iface %p, value %p.\n", iface, value );
-    return time_range_vector_create( NULL, 0, value );
+    return session_whole_range( impl_from_IMediaPlaybackSession2( iface ), value );
 }
 
 static HRESULT WINAPI session2_IsSupportedPlaybackRateRange( IMediaPlaybackSession2 *iface, DOUBLE rate1, DOUBLE rate2, boolean *value )
